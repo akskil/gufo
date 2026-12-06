@@ -389,6 +389,9 @@ std::size_t Executor::CheckpointSlotBytes(const Session& session) const {
 }
 
 bool Executor::ReservePrefillCheckpoint(const Session& session) const {
+  // A looped executor takes no checkpoints (MakePrefillCheckpoint).
+  if (options_.loop != nullptr)
+    return false;
   if (checkpoint_storage_[0])
     return true;
   try {
@@ -411,6 +414,8 @@ void Executor::ReleasePassCheckpointStorage() const noexcept {
 std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     Session& source, std::span<const std::int32_t> tokens, std::uint32_t prefix,
     std::string* error_msg, std::uint32_t slot, std::uint32_t previous) const {
+  if (LoopRefuses("prefill checkpoints", error_msg))
+    return nullptr;
   if (!MaterializeGdn(source, error_msg))
     return nullptr;
   // Any prefix of a text pass: the recurrences store their state when they
@@ -637,10 +642,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->options_ = options;
   e->schedule_ = VisitSchedule::Identity(model.config());
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
+  if (e->options_.loop != nullptr && !e->PrepareLoop(error_msg))
+    return nullptr;
   e->narrow_batch_ =
-      options.narrow_batch == 0
+      e->options_.narrow_batch == 0
           ? e->options_.max_batch
-          : std::min(options.narrow_batch, e->options_.max_batch);
+          : std::min(e->options_.narrow_batch, e->options_.max_batch);
   if (e->narrow_batch_ < e->options_.max_batch) {
     // Wide passes run on their own scratch, mapped only while they run
     // (#952). Without demand mapping, every pass is narrow.
@@ -921,6 +928,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       return nullptr;
     }
   }
+  if (e->options_.loop != nullptr && !e->UploadLoop(error_msg))
+    return nullptr;
   e->narrow_s_ = s;
   e->scratch_rows_ = e->narrow_batch_;
   if (e->scratch_arena_) {
@@ -1252,6 +1261,9 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   std::unique_ptr<Session> s(new Session());
   s->owner_ = this;
   s->mtp_enabled_ = mode == core::SessionMode::kSpeculative && has_mtp();
+  if (mode == core::SessionMode::kSpeculative &&
+      LoopRefuses("speculative sessions (MTP, DFlash2)", error_msg))
+    return nullptr;
   if (mode == core::SessionMode::kSpeculative && !speculative()) {
     AssignError(error_msg,
                 "speculative session requires a loaded MTP or DFlash2 drafter");

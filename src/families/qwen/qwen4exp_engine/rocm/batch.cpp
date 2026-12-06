@@ -256,6 +256,8 @@ void Executor::CombineBatch(float* res, const float* gamma,
 
 bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                                std::string* error) const {
+  if (LoopRefuses("the MTP draft block", error))
+    return false;
   const Config& c = config();
   DropReadyQ8();
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions) {
@@ -545,6 +547,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
 
 bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                         std::string* error) const {
+  if (LoopRefuses("the MTP draft heads", error))
+    return false;
   selected_logits_ = nullptr;
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions ||
       items.size() > options_.max_batch) {
@@ -975,6 +979,10 @@ bool Executor::ForwardWide(Session& session,
 bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
                                 std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
+  // The looped walk keeps per-pass rows (anchor, core output) for one
+  // session's pass at a time.
+  if (LoopRefuses(wide ? "wide verification" : "batched decoding", error))
+    return false;
   selected_logits_ = nullptr;
   wide_rows_ = 0;
   DropReadyQ8();

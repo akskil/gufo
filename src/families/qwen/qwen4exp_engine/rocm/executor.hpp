@@ -34,6 +34,7 @@
 #include "src/families/qwen/qwen4exp_engine/visit_schedule.hpp"
 #include "src/families/qwen/qwen4exp_kernels/qwen4exp_ops.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
+#include "src/families/qwen/qwen4exp_model/loop_adapter.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
@@ -360,7 +361,21 @@ public:
     /// (DflashFeatures) at the inputs of these layers (the completed outputs
     /// of layers 5, 15, 25, 35 and 45); all zero: none.
     std::array<std::uint32_t, 5> dflash2_layers{};
+    /// A looped-core adapter loaded for this model's Config (null: the
+    /// stock walk). Every pass then takes VisitSchedule::Looped with the
+    /// adapter's operators and LoRA deltas (executor_loop.cpp), eagerly:
+    /// no decode graphs, speculative sessions, snapshots, checkpoints,
+    /// batched or wide passes, custom stages or DFlash2, and passes of at
+    /// most kLoopMaxRows rows. Uploaded once; must not change afterwards.
+    std::shared_ptr<const LoopAdapter> loop{};
   };
+  /// Widest pass of a looped executor: the anchor and core-output rows it
+  /// keeps are FP32 [rows][HcDim] beside the stock scratch.
+  static constexpr std::uint32_t kLoopMaxRows = 2048;
+  /// The adapter of a looped executor, or null.
+  [[nodiscard]] const LoopAdapter* loop() const noexcept {
+    return options_.loop.get();
+  }
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],
   /// the four-stream mean of the residual at each capture layer. `ranges`
@@ -390,7 +405,7 @@ public:
   }
   /// Whether speculative sessions are possible (MTP or DFlash2).
   [[nodiscard]] bool speculative() const noexcept {
-    return has_mtp() || dflash2();
+    return options_.loop == nullptr && (has_mtp() || dflash2());
   }
   /// The last prompt pass's (`prompt`; empty after ClearDflashFeatures
   /// until one captures them) or other pass's features. Other passes replay
@@ -1004,6 +1019,47 @@ private:
   /// once, after allocating scratch (about 120 ms). Touches only scratch and
   /// restores DispatchState: no session or model state.
   bool CalibrateDecodeOverlap(std::string* error_msg);
+
+  // Looped-core adapter (executor_loop.cpp).
+  struct LoopDevice;
+  struct LoopVisitLoras;
+  /// Validates options_.loop against the executor, switches schedule_ to
+  /// the looped walk and caps the pass width (before scratch is sized).
+  bool PrepareLoop(std::string* error_msg);
+  /// Uploads the adapter and allocates its row scratch (after Create sized
+  /// the stock scratch).
+  bool UploadLoop(std::string* error_msg);
+  /// Sets `error_msg` and returns true when a looped executor refuses
+  /// `what`.
+  bool LoopRefuses(const char* what, std::string* error_msg) const;
+  /// The boundary operators before visit `visit` of an n-row pass (anchor
+  /// save, workspace entry, cross-pass mixer, on the materialized s_.res),
+  /// and the visit's LoRAs for the layer code (visit_lora_).
+  bool LoopBefore(std::uint32_t visit, std::uint32_t n,
+                  std::string* error_msg) const;
+  /// The core-output save after visit `visit`; clears visit_lora_.
+  bool LoopAfter(std::uint32_t visit, std::uint32_t n,
+                 std::string* error_msg) const;
+  /// Whether the visit in progress carries any LoRA (it then takes the
+  /// unfused routes) / one on `t`.
+  [[nodiscard]] bool LoraVisit() const noexcept {
+    return visit_lora_ != nullptr;
+  }
+  [[nodiscard]] bool HasLora(LoopTarget t) const noexcept;
+  /// y[t][0, out) += B (A x[t]) for the visit's LoRA on `t` (a no-op
+  /// without one), x rows `ldx` floats apart and y rows `ldy`. Forgets
+  /// staged copies of y.
+  void AddLora(LoopTarget t, const float* x, std::uint32_t ldx, float* y,
+               std::uint32_t ldy, std::uint32_t n) const;
+  /// The shared expert of a LoRA visit into s_.shexp_out: separate gate,
+  /// up and down projections, each followed by its delta.
+  bool LoopSharedExpertRows(const DeviceLayer& l, const float* x,
+                            std::uint32_t n, std::string* error_msg) const;
+  /// Whether a prompt pass may yield to its layer hook after visit `visit`:
+  /// never while the anchor or core-output rows are live.
+  [[nodiscard]] bool LoopYieldAllowed(std::uint32_t visit) const noexcept;
+  std::shared_ptr<LoopDevice> loop_dev_;
+  mutable const LoopVisitLoras* visit_lora_{nullptr};
 
   const DeviceModel* model_{nullptr};
   NgramTable* ngram_{nullptr};

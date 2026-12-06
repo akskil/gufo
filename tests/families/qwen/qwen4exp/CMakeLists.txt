@@ -250,6 +250,14 @@ set_tests_properties(qwen4exp.wide_verification PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
 add_dependencies(qwen4exp_tests qwen4exp_wide_verification_test)
 
+add_executable(qwen4exp_loop_ops_test loop_ops_test.cpp)
+target_include_directories(qwen4exp_loop_ops_test PRIVATE )
+target_link_libraries(qwen4exp_loop_ops_test PRIVATE qwen4exp_test_hip)
+add_test(NAME qwen4exp.loop_ops COMMAND qwen4exp_loop_ops_test)
+set_tests_properties(qwen4exp.loop_ops PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
+add_dependencies(qwen4exp_tests qwen4exp_loop_ops_test)
+
 add_executable(qwen4exp_dflash2_ops_test dflash2_ops_test.cpp)
 target_include_directories(qwen4exp_dflash2_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_dflash2_ops_test PRIVATE qwen4exp_test_hip)
@@ -267,6 +275,11 @@ set_tests_properties(qwen4exp.decode_graph PROPERTIES
 add_test(NAME qwen4exp.invalid_expert_routing
   COMMAND qwen4exp_wide_verification_test --invalid-router-only)
 set_tests_properties(qwen4exp.invalid_expert_routing PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
+# The looped-core adapter on an eight-layer variant of the same fixture.
+add_test(NAME qwen4exp.loop_walk
+  COMMAND qwen4exp_wide_verification_test --looped)
+set_tests_properties(qwen4exp.loop_walk PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;gfx1151")
 # The rope phase and RMS checks compare against the scalar CPU oracle.
 target_link_libraries(qwen4exp_attention_ops_test PRIVATE

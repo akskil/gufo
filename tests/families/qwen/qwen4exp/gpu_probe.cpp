@@ -15,9 +15,17 @@
 //                       [--decode-ids ids.bin] (prefill P, then feed C's
 //                       tokens one at a time; row i predicts the token
 //                       after ids[i], so score row i against ids[i + 1])
+// Looped-core adapter: --loop-adapter A.safetensors [--loop-passes T] runs
+//   every pass of the executor and of the --reference oracle looped. For the
+//   LoRA layout checks: --loop-targets gdn_qkv,... keeps only those LoRAs
+//   (both sides), --loop-lora-scale F multiplies their B, and
+//   --loop-unpermute gives the GPU the LoRAs in the checkpoint's value-head
+//   order instead of the GGUF one (a deliberately wrong layout).
+//   --loop-refusals prints what a looped executor refuses and exits.
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -33,6 +41,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
+#include "src/families/qwen/qwen4exp_model/loop_adapter.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/reference.hpp"
@@ -89,6 +98,137 @@ Stats Compare(const float* a, const float* b, std::size_t n) {
           max_abs};
 }
 
+constexpr std::array<const char*, q::kLoopTargetCount> kLoopTargetNames{
+    "gdn_qkv",     "gdn_z",     "gdn_a",      "gdn_b",  "gdn_out",
+    "attn_q",      "attn_k",    "attn_v",     "attn_o", "router",
+    "shared_gate", "shared_up", "shared_down"};
+
+/// Every LoRA set of `a` (core and coda), for `f(set)`.
+template<typename F>
+void ForEachLoraSet(q::LoopAdapter& a, F&& f) {
+  for (auto& set : a.core_loras)
+    f(set);
+  for (auto& set : a.coda_loras)
+    f(set);
+}
+
+/// Undoes the loader's value-head permutation of the GDN LoRAs
+/// (LoopGgufValueHead): their rows or columns return to the checkpoint's
+/// order.
+void UnpermuteValueHeads(q::LoopAdapter& a, const q::Config& c) {
+  const std::uint32_t hk = c.ssm_num_k_heads, hv = c.ssm_num_v_heads;
+  const std::size_t d = c.ssm_head_dim;
+  std::vector<std::uint32_t> back(hv);
+  for (std::uint32_t v = 0; v < hv; ++v)
+    back[q::LoopGgufValueHead(v, hk, hv)] = v;
+  ForEachLoraSet(a, [&](q::LoopLayerLoras& set) {
+    for (std::size_t t = 0; t < q::kLoopTargetCount; ++t) {
+      auto& l = set.target[t];
+      if (l.empty())
+        continue;
+      switch (static_cast<q::LoopTarget>(t)) {
+        case q::LoopTarget::kGdnQkv:
+          gufo::loop::PermuteRowBlocks(l.b, l.rank,
+                                       2 * std::size_t{c.SsmKeyDim()}, d, back);
+          break;
+        case q::LoopTarget::kGdnZ:
+          gufo::loop::PermuteRowBlocks(l.b, l.rank, 0, d, back);
+          break;
+        case q::LoopTarget::kGdnA:
+        case q::LoopTarget::kGdnB:
+          gufo::loop::PermuteRowBlocks(l.b, l.rank, 0, 1, back);
+          break;
+        case q::LoopTarget::kGdnOut:
+          gufo::loop::PermuteColumnBlocks(l.a, l.in, 0, d, back);
+          break;
+        default:
+          break;
+      }
+    }
+  });
+}
+
+/// --loop-refusals: what a looped executor refuses, one line each.
+int PrintLoopRefusals(q::rocm::Executor& executor,
+                      const q::rocm::DeviceModel& device, q::NgramTable* ngram,
+                      q::rocm::Executor::Options options) {
+  std::string error;
+  const auto show = [](const char* what, bool refused,
+                       const std::string& message) {
+    std::printf("refusal %-22s %s: %s\n", what,
+                refused ? "REFUSED" : "ACCEPTED", message.c_str());
+  };
+  {
+    auto spec = executor.CreateSession(gufo::core::SessionMode::kSpeculative,
+                                       256, &error);
+    show("speculative-session", spec == nullptr, error);
+  }
+  for (const bool stages : {false, true}) {
+    auto other = options;
+    if (stages) {
+      static gufo::ext::qwen::qwen4exp::Stages custom;
+      other.stages = &custom;
+    } else {
+      other.dflash2_layers = {5, 15, 25, 35, 45};
+    }
+    error.clear();
+    auto e = q::rocm::Executor::Create(device, ngram, other, &error);
+    show(stages ? "custom-stages" : "dflash2", e == nullptr, error);
+  }
+  auto session = executor.CreateSession(
+      gufo::core::SessionMode::kAutoregressive, 256, &error);
+  if (!session) {
+    std::fprintf(stderr, "session failed: %s\n", error.c_str());
+    return 1;
+  }
+  const std::vector<std::int32_t> tokens{785, 6722, 315, 9625, 374};
+  std::vector<float> logits(executor.config().vocab_size);
+  error.clear();
+  const bool prefill =
+      executor.Forward(*session, std::span(tokens.data(), 4), 1, logits.data(),
+                       q::rocm::Executor::ForwardMode::kPrefill, &error);
+  show("(prefill, control)", !prefill, error);
+  error.clear();
+  const bool verify = executor.Forward(
+      *session, std::span(tokens.data() + 4, 1), 1, logits.data(),
+      q::rocm::Executor::ForwardMode::kVerify, &error);
+  show("verify-pass", !verify, error);
+  error.clear();
+  const bool checkpoint_reserved = executor.ReservePrefillCheckpoint(*session);
+  show("checkpoint-reserve", !checkpoint_reserved, "returns false");
+  error.clear();
+  auto checkpoint =
+      executor.MakePrefillCheckpoint(*session, std::span(tokens), 1, &error);
+  show("prefill-checkpoint", checkpoint == nullptr, error);
+  error.clear();
+  std::vector<std::uint8_t> payload(16);
+  const bool saved = executor.SaveSnapshot(*session, 0, payload, &error);
+  show("snapshot-save", !saved, error);
+  error.clear();
+  const bool restored =
+      executor.RestoreSnapshot(*session, payload, nullptr, &error);
+  show("snapshot-restore", !restored, error);
+  error.clear();
+  const q::rocm::Executor::BatchItem item{
+      session.get(), std::span(tokens.data() + 4, 1), false};
+  const bool batched = executor.ForwardBatch(std::span(&item, 1), &error);
+  show("batched-decode", !batched, error);
+  error.clear();
+  const bool wide =
+      executor.ForwardWide(*session, std::span(tokens.data() + 4, 1), &error);
+  show("wide-verification", !wide, error);
+  error.clear();
+  const bool mtp = executor.MtpForward(*session, std::span(tokens.data(), 1),
+                                       -1, {}, &error);
+  show("mtp-forward", !mtp, error);
+  error.clear();
+  const bool decode = executor.Forward(
+      *session, std::span(tokens.data() + 4, 1), 1, logits.data(),
+      q::rocm::Executor::ForwardMode::kDecode, &error);
+  show("(decode, control)", !decode, error);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -110,6 +250,12 @@ int main(int argc, char** argv) {
   std::uint32_t batch = 512;
   std::uint32_t context = 4096;
   float yarn_factor = 1.0F;
+  std::string loop_path;
+  std::uint32_t loop_passes = 2;
+  std::string loop_targets;
+  float loop_lora_scale = 1.0F;
+  bool loop_unpermute = false;
+  bool loop_refusals = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     auto next = [&]() -> std::string {
@@ -210,6 +356,30 @@ int main(int argc, char** argv) {
       every_pass_rows = rows;
     } else if (arg == "--nll") {
       nll_path = next();
+    } else if (arg == "--loop-adapter") {
+      loop_path = next();
+    } else if (arg == "--loop-passes") {
+      const auto value = next();
+      const auto [end, ec] = std::from_chars(
+          value.data(), value.data() + value.size(), loop_passes);
+      if (ec != std::errc{} || end != value.data() + value.size()) {
+        std::fprintf(stderr, "--loop-passes requires an integer\n");
+        return 2;
+      }
+    } else if (arg == "--loop-targets") {
+      loop_targets = next();
+    } else if (arg == "--loop-lora-scale") {
+      const auto value = next();
+      const auto [end, ec] = std::from_chars(
+          value.data(), value.data() + value.size(), loop_lora_scale);
+      if (ec != std::errc{} || end != value.data() + value.size()) {
+        std::fprintf(stderr, "--loop-lora-scale requires a number\n");
+        return 2;
+      }
+    } else if (arg == "--loop-unpermute") {
+      loop_unpermute = true;
+    } else if (arg == "--loop-refusals") {
+      loop_refusals = true;
     } else {
       std::fprintf(stderr, "unknown argument %s\n", arg.c_str());
       return 2;
@@ -283,6 +453,63 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "--depth leaves no room for the cost-audit suffix\n");
     return 2;
   }
+  // The looped-core adapter: the oracle's copy, and the executor's (the same
+  // unless --loop-unpermute).
+  std::shared_ptr<q::LoopAdapter> cpu_loop;
+  std::shared_ptr<q::LoopAdapter> gpu_loop;
+  if (!loop_path.empty()) {
+    q::LoopAdapterOptions loop_options;
+    loop_options.passes = loop_passes;
+    auto loaded = q::LoadLoopAdapter(loop_path, c, loop_options, &error);
+    if (!loaded) {
+      std::fprintf(stderr, "loop adapter failed: %s\n", error.c_str());
+      return 1;
+    }
+    cpu_loop = std::make_shared<q::LoopAdapter>(std::move(*loaded));
+    if (!loop_targets.empty()) {
+      std::array<bool, q::kLoopTargetCount> keep{};
+      std::size_t begin = 0;
+      while (begin <= loop_targets.size()) {
+        const auto end =
+            std::min(loop_targets.find(',', begin), loop_targets.size());
+        const auto name = loop_targets.substr(begin, end - begin);
+        const auto it =
+            std::find_if(kLoopTargetNames.begin(), kLoopTargetNames.end(),
+                         [&](const char* n) { return name == n; });
+        if (it == kLoopTargetNames.end()) {
+          std::fprintf(stderr, "unknown loop target %s\n", name.c_str());
+          return 2;
+        }
+        keep[static_cast<std::size_t>(it - kLoopTargetNames.begin())] = true;
+        begin = end + 1;
+      }
+      ForEachLoraSet(*cpu_loop, [&](q::LoopLayerLoras& set) {
+        for (std::size_t t = 0; t < q::kLoopTargetCount; ++t)
+          if (!keep[t])
+            set.target[t] = {};
+      });
+    }
+    if (loop_lora_scale != 1.0F)
+      ForEachLoraSet(*cpu_loop, [&](q::LoopLayerLoras& set) {
+        for (auto& l : set.target)
+          for (float& v : l.b)
+            v *= loop_lora_scale;
+      });
+    std::size_t hooks = 0;
+    ForEachLoraSet(*cpu_loop, [&](q::LoopLayerLoras& set) {
+      for (const auto& l : set.target)
+        hooks += l.empty() ? 0 : 1;
+    });
+    gpu_loop = cpu_loop;
+    if (loop_unpermute) {
+      gpu_loop = std::make_shared<q::LoopAdapter>(*cpu_loop);
+      UnpermuteValueHeads(*gpu_loop, c);
+    }
+    std::printf("%s\nloop adapter sha256 %s passes %u LoRA sets kept %zu%s\n",
+                cpu_loop->summary.c_str(), cpu_loop->sha256.c_str(),
+                cpu_loop->shape.passes, hooks,
+                loop_unpermute ? " (GPU copy in checkpoint head order)" : "");
+  }
   std::unique_ptr<q::NgramTable> ngram;
   if (c.ple_layer >= 0) {
     const auto& t = weights->ple_table;
@@ -344,11 +571,19 @@ int main(int argc, char** argv) {
   // tests/families/qwen/qwen4exp/CMakeLists.txt) launches through its own
   // operator table.
   options.ops = &QWEN4EXP_PROBE_MODEL_NS::rocm::Ops();
+  options.loop = gpu_loop;
   auto executor =
       q::rocm::Executor::Create(*device, ngram.get(), options, &error);
   if (!executor) {
     std::fprintf(stderr, "executor failed: %s\n", error.c_str());
     return 1;
+  }
+  if (loop_refusals) {
+    if (!gpu_loop) {
+      std::fprintf(stderr, "--loop-refusals requires --loop-adapter\n");
+      return 2;
+    }
+    return PrintLoopRefusals(*executor, *device, ngram.get(), options);
   }
   if (cost_audit) {
     try {
@@ -411,6 +646,7 @@ int main(int argc, char** argv) {
   std::vector<float> gpu_logits;
   std::vector<float> nll;  ///< --nll: per-position next-token NLL
   std::size_t logit_rows = 0;
+  const auto prefill_start = std::chrono::steady_clock::now();
   for (std::size_t off = 0; off < tokens.size(); off += batch) {
     const std::size_t n = std::min<std::size_t>(batch, tokens.size() - off);
     const auto rows = static_cast<std::uint32_t>(
@@ -459,6 +695,13 @@ int main(int argc, char** argv) {
       logit_rows = rows;
     }
   }
+  {  // timing, every run
+    const double seconds = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - prefill_start)
+                               .count();
+    std::printf("prefill %zu tokens %.3f s %.1f tok/s\n", tokens.size(),
+                seconds, static_cast<double>(tokens.size()) / seconds);
+  }
   if (!nll_path.empty()) {
     std::ofstream file(nll_path, std::ios::binary);
     file.write(reinterpret_cast<const char*>(nll.data()),
@@ -478,6 +721,7 @@ int main(int argc, char** argv) {
     // through the decode path and dump each step's logits.
     std::vector<float> row(c.vocab_size);
     std::size_t steps = 0;
+    const auto decode_start = std::chrono::steady_clock::now();
     for (const auto t : continuation) {
       if (!executor->Forward(*session, std::span<const std::int32_t>(&t, 1), 1,
                              row.data(),
@@ -511,6 +755,14 @@ int main(int argc, char** argv) {
     }
     std::printf("decode steps %zu after %zu prompt tokens\n", steps,
                 tokens.size());
+    {  // timing, every run
+      const double seconds =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                        decode_start)
+              .count();
+      std::printf("decode %zu steps %.3f s %.2f tok/s\n", steps, seconds,
+                  static_cast<double>(steps) / seconds);
+    }
     return 0;
   }
   if (dump.is_open()) {
@@ -547,8 +799,10 @@ int main(int argc, char** argv) {
   }
 
   if (reference) {
+    // With a loop adapter the oracle runs the same looped walk.
     q::ReferenceModel ref(*weights, ngram.get(),
-                          static_cast<std::uint32_t>(tokens.size()));
+                          static_cast<std::uint32_t>(tokens.size()),
+                          q::ReferenceModel::Storage::kFloat32, cpu_loop.get());
     std::vector<float> ref_logits(c.vocab_size);
     const std::size_t first = tokens.size() - logit_rows;
     for (std::size_t i = 0; i < tokens.size(); ++i) {

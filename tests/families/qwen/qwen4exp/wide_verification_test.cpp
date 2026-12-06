@@ -5,6 +5,11 @@
 // geometry and weight formats (Q8_0 projections, Q4_K/Q5_1 experts, BF16
 // indexer, F16 router, PLE and the Q8_0 MTP block) with four trunk layers
 // and a reduced vocabulary and expert count, so no model file is loaded.
+// --looped runs the looped-core adapter checks on an eight-layer variant
+// with a random adapter (core [2, 6), coda [6, 8)): one-pass against chunked
+// prefill, run-to-run determinism of prefill and eager decode, an adapter
+// whose gates and LoRAs are all zero against the stock walk, and the
+// refusal of speculative sessions.
 
 #include <hip/hip_runtime.h>
 
@@ -27,6 +32,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
+#include "src/families/qwen/qwen4exp_model/loop_adapter.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
@@ -709,6 +715,251 @@ void InvalidRouterChecks(Executor& exec, const rocm::DeviceModel& model) {
   RequireExact(expected, actual, "routing failure changed subsequent logits");
 }
 
+/// A random looped-core adapter for `c` (eight layers): core [2, 6) with
+/// cross-pass mixers at steps 0 and 2, coda [6, 8), every LoRA target its
+/// layer has. With `zero`, every gate and LoRA is zero: the looped walk then
+/// computes what the stock one does.
+std::shared_ptr<const qfn::LoopAdapter> SyntheticLoopAdapter(
+    const qfn::Config& c, std::uint32_t passes, bool zero) {
+  std::uint64_t state = 0x100F + passes;
+  const auto uniform = [&] {  // [-1, 1), splitmix64
+    std::uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return static_cast<float>(z >> 40) / 8388608.0F - 1.0F;
+  };
+  const auto fill = [&](std::size_t count, float center, float spread) {
+    std::vector<float> v(count);
+    for (float& x : v)
+      x = zero && center == 0.0F ? 0.0F : center + spread * uniform();
+    return v;
+  };
+  auto a = std::make_shared<qfn::LoopAdapter>();
+  a->shape = {c.num_layers, 2, 6, passes};
+  a->coda_layers = 2;
+  a->eps = 1e-6F;
+  const std::uint32_t n = c.HcDim();
+  const std::uint32_t rank = 32;
+  a->entry.rank = rank;
+  a->entry.norm_s = fill(n, 1.0F, 0.1F);
+  a->entry.norm_a = fill(n, 1.0F, 0.1F);
+  a->entry.entry_a =
+      fill(std::size_t{rank} * 2 * n, 0.0F, 1.0F / std::sqrt(2.0F * n));
+  a->entry.entry_b = fill(std::size_t{n} * rank, 0.0F, 0.05F);
+  for (std::uint32_t p = 1; p < passes; ++p)
+    a->entry.passes.push_back(gufo::loop::FoldWorkspaceEntryGates(
+        fill(n, 0.0F, 1.0F), fill(n, 0.0F, 0.3F), false));
+  a->mixer_steps = {0, 2};
+  a->mixers.resize(a->shape.CoreLen());
+  for (const std::uint32_t step : a->mixer_steps) {
+    auto& m = a->mixers[step];
+    m.rank = 16;
+    m.norm = fill(n, 1.0F, 0.1F);
+    m.mix_a = fill(std::size_t{m.rank} * n, 0.0F, 1.0F / std::sqrt(1.0F * n));
+    m.mix_b = fill(std::size_t{n} * m.rank, 0.0F, 0.05F);
+    for (std::uint32_t p = 1; p < passes; ++p)
+      m.passes.push_back(gufo::loop::FoldCrossPassMixerGates(
+          fill(n, 0.0F, 0.3F), fill(n, 0.0F, 0.1F), false));
+  }
+  // (in, out) of each target on layer `il`, or (0, 0) when it has none.
+  const auto dims = [&](std::uint32_t il, qfn::LoopTarget t) {
+    using T = qfn::LoopTarget;
+    const bool linear = c.IsLinearLayer(il);
+    const std::uint32_t h = c.hidden_size;
+    switch (t) {
+      case T::kGdnQkv:
+        return linear ? std::pair(h, c.SsmConvChannels()) : std::pair(0U, 0U);
+      case T::kGdnZ:
+        return linear ? std::pair(h, c.SsmValueDim()) : std::pair(0U, 0U);
+      case T::kGdnA:
+      case T::kGdnB:
+        return linear ? std::pair(h, c.ssm_num_v_heads) : std::pair(0U, 0U);
+      case T::kGdnOut:
+        return linear ? std::pair(c.SsmValueDim(), h) : std::pair(0U, 0U);
+      case T::kAttnQ:
+        return linear ? std::pair(0U, 0U) : std::pair(h, 2 * c.AttentionQDim());
+      case T::kAttnK:
+      case T::kAttnV:
+        return linear ? std::pair(0U, 0U) : std::pair(h, c.AttentionKvDim());
+      case T::kAttnO:
+        return linear ? std::pair(0U, 0U) : std::pair(c.AttentionQDim(), h);
+      case T::kRouter:
+        return std::pair(h, c.num_experts);
+      case T::kSharedGate:
+      case T::kSharedUp:
+        return std::pair(h, c.shared_expert_ff);
+      case T::kSharedDown:
+        return std::pair(c.shared_expert_ff, h);
+    }
+    return std::pair(0U, 0U);
+  };
+  const auto loras = [&](std::uint32_t il) {
+    qfn::LoopLayerLoras set;
+    if (zero)
+      return set;
+    for (std::size_t t = 0; t < qfn::kLoopTargetCount; ++t) {
+      const auto [in, out] = dims(il, static_cast<qfn::LoopTarget>(t));
+      if (in == 0)
+        continue;
+      auto& l = set.target[t];
+      l.rank = 16;
+      l.in = in;
+      l.out = out;
+      l.a = fill(std::size_t{l.rank} * in, 0.0F,
+                 1.0F / std::sqrt(static_cast<float>(in)));
+      l.b = fill(std::size_t{out} * l.rank, 0.0F, 0.05F);
+    }
+    return set;
+  };
+  for (std::uint32_t p = 1; p < passes; ++p)
+    for (std::uint32_t step = 0; step < a->shape.CoreLen(); ++step)
+      a->core_loras.push_back(loras(a->shape.core_start + step));
+  for (std::uint32_t i = 0; i < a->coda_layers; ++i)
+    a->coda_loras.push_back(loras(a->shape.core_end + i));
+  return a;
+}
+
+/// The looped checks (see the file comment). Returns the failure count.
+int LoopedChecks(const rocm::DeviceModel& model, qfn::NgramTable* ngram) {
+  const auto& c = model.config();
+  const auto vocab = c.vocab_size;
+  const auto make = [&](std::shared_ptr<const qfn::LoopAdapter> loop) {
+    std::string error;
+    auto exec = Executor::Create(
+        model, ngram,
+        {.ops = &gufo::models::qwen4exp::rocm::testing::OpsForHidden(
+             c.hidden_size),
+         .max_batch = 512,
+         .max_logit_rows = 8,
+         .loop = std::move(loop)},
+        &error);
+    if (!exec)
+      Throw("looped executor", error);
+    return exec;
+  };
+  std::vector<std::int32_t> prompt(300);
+  for (std::uint32_t t = 0; t < prompt.size(); ++t)
+    prompt[t] =
+        static_cast<std::int32_t>((t * 2654435761U + 11U) % (vocab - 2));
+  // The prompt in `chunk`-token passes (the last row's logits), then six
+  // decode steps, greedy or on `forced` tokens; every logit row in order.
+  const auto run = [&](const Executor& exec, std::uint32_t chunk,
+                       const std::vector<std::int32_t>* forced = nullptr) {
+    std::string error;
+    auto session = exec.CreateSession(gufo::core::SessionMode::kAutoregressive,
+                                      1024, &error);
+    if (!session)
+      Throw("looped session", error);
+    std::vector<float> rows(vocab);
+    for (std::size_t first = 0; first < prompt.size(); first += chunk) {
+      const auto count = std::min<std::size_t>(chunk, prompt.size() - first);
+      const bool last = first + count == prompt.size();
+      if (!exec.Forward(
+              *session,
+              std::span<const std::int32_t>(prompt).subspan(first, count),
+              last ? 1 : 0, last ? rows.data() : nullptr,
+              Executor::ForwardMode::kPrefill, &error))
+        Throw("looped prefill", error);
+    }
+    std::vector<float> logits(vocab);
+    std::int32_t token = forced != nullptr ? (*forced)[0] : Argmax(rows);
+    for (std::size_t step = 0; step < 6; ++step) {
+      if (!exec.Forward(*session, std::span<const std::int32_t>(&token, 1), 1,
+                        logits.data(), Executor::ForwardMode::kDecode, &error))
+        Throw("looped decode", error);
+      rows.insert(rows.end(), logits.begin(), logits.end());
+      token = forced != nullptr && step + 1 < forced->size()
+                  ? (*forced)[step + 1]
+                  : Argmax(logits);
+    }
+    return rows;
+  };
+  // Largest |a - b| and the rows whose argmax differs.
+  const auto compare = [&](const std::vector<float>& a,
+                           const std::vector<float>& b) {
+    float worst = 0.0F;
+    int argmax = 0;
+    for (std::size_t r = 0; r * vocab < a.size(); ++r) {
+      const auto ra = std::span<const float>(a).subspan(r * vocab, vocab);
+      const auto rb = std::span<const float>(b).subspan(r * vocab, vocab);
+      for (std::size_t i = 0; i < vocab; ++i)
+        worst = std::max(worst, std::fabs(ra[i] - rb[i]));
+      argmax += Argmax(ra) != Argmax(rb);
+    }
+    return std::pair(worst, argmax);
+  };
+  const auto exact = [](const std::vector<float>& a,
+                        const std::vector<float>& b) {
+    return a.size() == b.size() &&
+           std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+  };
+  int failures = 0;
+  // The stock walk on the same model, for reference.
+  auto stock = make(nullptr);
+  const auto stock_rows = run(*stock, 300);
+  bool stock_chunks_exact = true;
+  for (const std::uint32_t chunk : {16U, 100U, 7U}) {
+    const bool same = exact(run(*stock, chunk), stock_rows);
+    stock_chunks_exact &= same;
+    std::cout << "stock prompt in " << chunk
+              << "-token passes: " << (same ? "exact" : "differs")
+              << " against one pass\n";
+  }
+  for (const std::uint32_t passes : {2U, 3U}) {
+    auto looped = make(SyntheticLoopAdapter(c, passes, false));
+    std::string error;
+    if (looped->CreateSession(gufo::core::SessionMode::kSpeculative, 256,
+                              &error) != nullptr ||
+        error.find("looped-core adapter") == std::string::npos) {
+      std::cout << "T=" << passes << " speculative session NOT refused\n";
+      ++failures;
+    }
+    const auto one = run(*looped, 300);
+    const bool repeat = exact(run(*looped, 300), one);
+    std::cout << "T=" << passes << " prefill + eager decode run twice: "
+              << (repeat ? "exact" : "DIFFERS") << '\n';
+    failures += !repeat;
+    const auto [moved, moved_argmax] = compare(one, stock_rows);
+    std::cout << "T=" << passes << " looped vs stock walk: max|d| " << moved
+              << ", argmax differs in " << moved_argmax << " of 7 rows\n";
+    if (moved == 0.0F) {
+      std::cout << "T=" << passes << " the adapter changed nothing\n";
+      ++failures;
+    }
+    for (const std::uint32_t chunk : {16U, 100U, 7U}) {
+      const auto rows = run(*looped, chunk);
+      const auto [worst, argmax] = compare(rows, one);
+      const bool same = exact(rows, one);
+      std::cout << "T=" << passes << " prompt in " << chunk << "-token passes: "
+                << (same ? "exact"
+                         : "max|d| " + std::to_string(worst) +
+                               ", argmax rows " + std::to_string(argmax))
+                << " against one pass\n";
+      // As exact as the stock walk is.
+      failures += stock_chunks_exact ? !same : argmax != 0;
+    }
+  }
+  // All-zero gates and LoRAs: every extra pass recomputes the core from the
+  // anchor, so the result is the stock walk's up to the unfused boundaries.
+  // The synthetic logits are nearly flat (near-ties flip the argmax), so the
+  // decode steps take the stock walk's greedy tokens on both sides.
+  std::vector<std::int32_t> stock_tokens;
+  for (std::size_t r = 0; r < 6; ++r)
+    stock_tokens.push_back(
+        Argmax(std::span<const float>(stock_rows).subspan(r * vocab, vocab)));
+  auto zero = make(SyntheticLoopAdapter(c, 2, true));
+  for (const std::uint32_t chunk : {300U, 7U}) {
+    const auto [worst, argmax] =
+        compare(run(*zero, chunk, &stock_tokens), stock_rows);
+    std::cout << "zero adapter vs stock walk (prompt in " << chunk
+              << "-token passes, stock tokens): max|d| " << worst
+              << ", argmax differs in " << argmax << " of 7 rows\n";
+    failures += worst > 0.05F;
+  }
+  return failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -716,11 +967,16 @@ int main(int argc, char** argv) {
       argc == 2 && std::string_view(argv[1]) == "--decode-graph-only";
   const bool router_only =
       argc == 2 && std::string_view(argv[1]) == "--invalid-router-only";
+  const bool looped = argc == 2 && std::string_view(argv[1]) == "--looped";
   const bool focused = graph_only || router_only;
-  if (argc != 1 && !focused)
+  if (argc != 1 && !focused && !looped)
     return 2;
   try {
     auto config = SyntheticConfig();
+    if (looped) {
+      config.num_layers = 8;  // core [2, 6) after the PLE layer, coda [6, 8)
+      config.num_layers_all = 9;
+    }
     if (focused) {
       config.vocab_size = 256;
       config.ple_eos_token = 255;
@@ -728,7 +984,8 @@ int main(int argc, char** argv) {
     }
     auto model = rocm::DeviceModelTestAccess::Build(config);
     std::string error;
-    if (!focused && !model->SetDraftVocab(2048, {8000, 8001}, &error))
+    if (!focused && !looped &&
+        !model->SetDraftVocab(2048, {8000, 8001}, &error))
       Throw("draft vocabulary", error);
     // The n-gram rows come from a BF16 table file, as from the artifact.
     TemporaryDirectory temp("qfn-wide-verification");
@@ -755,6 +1012,15 @@ int main(int argc, char** argv) {
     gufo::platform::CloseFile(file);
     if (!ngram)
       Throw("n-gram table", error);
+    if (looped) {
+      const int failures = LoopedChecks(*model, ngram.get());
+      if (failures != 0) {
+        std::cerr << failures << " looped check(s) failed\n";
+        return 1;
+      }
+      std::cout << "looped walk checks passed\n";
+      return 0;
+    }
     // A whole 2,030-token prompt in one pass needs the wide scratch. The
     // focused graph regression needs only short prompts around a small budget.
     auto exec = Executor::Create(

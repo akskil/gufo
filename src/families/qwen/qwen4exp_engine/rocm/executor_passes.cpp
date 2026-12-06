@@ -122,6 +122,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     prefetch_next_ = next;
   }
   const bool speculative = mode == ForwardMode::kVerify;
+  if ((speculative && LoopRefuses("verification passes", error_msg)) ||
+      (!checkpoints.empty() && LoopRefuses("prefill checkpoints", error_msg)))
+    return false;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
@@ -299,8 +302,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // Decode-sized batches replay as graphs; a pooling backlog (the first
   // batch past the budget) needs the wider eager grid.
   const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;
-  const bool graph = !prefill_phase && n <= kVecBatch &&
-                     pool_grid <= graph_pool_grid &&
+  // A looped executor runs every pass eagerly.
+  const bool graph = options_.loop == nullptr && !prefill_phase &&
+                     n <= kVecBatch && pool_grid <= graph_pool_grid &&
                      session.position_ >= session.VisionLayout().PrefixLength();
   const std::uint64_t key = static_cast<std::uint64_t>(n) |
                             (static_cast<std::uint64_t>(n_logits) << 16) |
@@ -578,6 +582,7 @@ bool Executor::ForwardBody(Session& session, const VisitSchedule& schedule,
                            std::span<PrefillCheckpoint* const> checkpoints,
                            bool embeddings_ready) const {
   UseYarn(session);
+  visit_lora_ = nullptr;  // a failed pass may have left its visit's LoRAs
   const Config& c = config();
   if (first_visit == 0) {
     if (!Check(hipMemcpyAsync(session.control_, control_host_,
@@ -614,16 +619,21 @@ bool Executor::ForwardBody(Session& session, const VisitSchedule& schedule,
         !PromptLayer(il, n, &view, error_msg))
       return false;
     const DeviceLayer& l = *view;
+    // Loop operators on the materialized residual (the schedule fuses no
+    // combine into this visit then), and the visit's LoRAs.
+    if (schedule.looped() && !LoopBefore(vi, n, error_msg))
+      return false;
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, speculative, error_msg,
                                  embeddings_ready, checkpoints)) {
       return false;
     }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
-    const bool half_only = WidePrefill(n) && n <= options_.max_batch &&
-                           l.linear && DenseF16Route(l.ssm_in, n) &&
-                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    // A LoRA visit reads the F32 mix.
+    const bool half_only =
+        !LoraVisit() && WidePrefill(n) && n <= options_.max_batch && l.linear &&
+        DenseF16Route(l.ssm_in, n) && l.ssm_alpha_beta.type == GgmlType::kF16 &&
+        l.ssm_alpha_beta.cols == l.ssm_in.cols;
     mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
     const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject,
                                 n, error_msg, half_only);
@@ -682,7 +692,7 @@ bool Executor::ForwardBody(Session& session, const VisitSchedule& schedule,
           stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
       // The wide FFN reads the mix only through its F16 rows (router, routed
       // experts) and tiled Q8 rows (shared expert).
-      const bool no_f32 = prefill_phase && defer_residual_ &&
+      const bool no_f32 = !LoraVisit() && prefill_phase && defer_residual_ &&
                           rows <= options_.max_batch &&
                           l.router.type == GgmlType::kF16 &&
                           l.shexp_gate.type == GgmlType::kQ8_0 &&
@@ -755,9 +765,11 @@ bool Executor::ForwardBody(Session& session, const VisitSchedule& schedule,
       return false;
     }
     normed = next_norm != nullptr;
+    if (schedule.looped() && !LoopAfter(vi, n, error_msg))
+      return false;
     // A pass whose n-gram rows were not prefetched (a prompt's first) waits
     // for the table read at the PLE layer: yield right after it as well.
-    if (hook_ && prefill_phase && !last_visit &&
+    if (hook_ && prefill_phase && !last_visit && LoopYieldAllowed(vi) &&
         (std::ranges::binary_search(hook_layers_, vi) ||
          (ple_cold_ && c.IsPleLayer(il))) &&
         !RunLayerHook(session, error_msg))
@@ -1284,6 +1296,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
                             std::string* error_msg,
                             std::shared_ptr<SnapshotState>* deferred,
                             std::shared_ptr<void> storage) const {
+  if (LoopRefuses("snapshots", error_msg))
+    return false;
   if (session.owner_ != this) {
     AssignError(error_msg, "session belongs to another executor");
     return false;
@@ -1458,6 +1472,8 @@ bool Executor::RestoreSnapshot(Session& session,
                                SnapshotInfo* info, std::string* error_msg,
                                std::uint32_t next_drafts,
                                const SnapshotState* deferred) const {
+  if (LoopRefuses("snapshot restores", error_msg))
+    return false;
   if (session.owner_ != this) {
     AssignError(error_msg, "session belongs to another executor");
     return false;
@@ -2027,6 +2043,8 @@ bool Executor::MtpForward(Session& session,
                           std::int32_t hidden_row, MtpOutput output,
                           std::string* error_msg,
                           const float* hidden_source) const {
+  if (LoopRefuses("the MTP draft block", error_msg))
+    return false;
   DropReadyQ8();
   const auto n = static_cast<std::uint32_t>(tokens.size());
   if (session.owner_ != this ||
