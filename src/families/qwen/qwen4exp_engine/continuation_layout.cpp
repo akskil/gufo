@@ -22,14 +22,18 @@ bool IsPool(ContinuationPart part) {
 ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
                                        std::uint32_t context,
                                        std::uint32_t kept_rows,
-                                       std::size_t draft_window_bytes)
+                                       std::size_t draft_window_bytes,
+                                       const VisitSchedule* schedule)
     : context_(context), ratio_(c.compress_ratio), mtp_(mtp) {
   if (!context || context > c.MaxContextLength() || !ratio_ ||
       !c.full_attention_interval || !c.num_layers || !c.AttentionKvDim() ||
       !c.indexer_head_dim || !c.indexer_top_k || !c.ssm_conv_kernel ||
       !c.ssm_head_dim || !c.ssm_num_v_heads || !c.HcDim() || !c.vocab_size ||
-      (mtp && !kept_rows))
+      (mtp && !kept_rows) ||
+      (schedule != nullptr && schedule->num_layers() != c.num_layers))
     throw std::invalid_argument("invalid qwen4exp continuation geometry");
+  const VisitSchedule walk =
+      schedule != nullptr ? *schedule : VisitSchedule::Identity(c);
   raw_capacity_ = std::min(context, std::max(c.indexer_top_k, ratio_ - 1));
   const auto add = [&](ContinuationPart part, std::size_t row,
                        std::size_t state, std::uint32_t layer = 0) {
@@ -47,8 +51,9 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
   add(ContinuationPart::kTokens, sizeof(std::int32_t), 0);
   add(ContinuationPart::kLogits, 0, std::size_t{c.vocab_size} * sizeof(float));
   add(ContinuationPart::kMetadata, 0, kContinuationMetadataBytes);
-  for (std::uint32_t layer = 0; layer < c.num_layers; ++layer) {
-    if (c.IsLinearLayer(layer)) {
+  // Per state slot, in ascending slot order.
+  for (std::uint32_t layer = 0; layer < walk.num_slots(); ++layer) {
+    if (walk.SlotLinear(layer)) {
       add(ContinuationPart::kConvolution, 0,
           std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() *
               sizeof(float),

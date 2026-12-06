@@ -7,6 +7,7 @@
 #include <span>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_engine/visit_schedule.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
@@ -41,6 +42,7 @@ enum class ContinuationPart {
 struct ContinuationComponent {
   cache::ComponentDescriptor descriptor;
   ContinuationPart part;
+  /// The state slot of per-layer parts: the layer itself in the stock walk.
   std::uint32_t layer{0};
 };
 
@@ -57,10 +59,13 @@ using ContinuationBackingClass = cache::BackingClass;
 class ContinuationLayout {
 public:
   /// `draft_window_bytes`: a DFlash2 session's cached drafter window
-  /// (Dflash2::kWindowBytes), zero for none.
+  /// (Dflash2::kWindowBytes), zero for none. `schedule` names the state
+  /// slots and their kinds (the executor's); null is the Config's identity
+  /// walk.
   ContinuationLayout(const Config&, bool mtp, std::uint32_t context,
                      std::uint32_t kept_rows,
-                     std::size_t draft_window_bytes = 0);
+                     std::size_t draft_window_bytes = 0,
+                     const VisitSchedule* schedule = nullptr);
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
   }

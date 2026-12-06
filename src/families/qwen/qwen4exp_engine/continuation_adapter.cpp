@@ -256,7 +256,8 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
           mode == core::SessionMode::kSpeculative && model_ &&
                   model_->HasDflash2()
               ? Dflash2::kWindowBytes
-              : 0),
+              : 0,
+          model_ ? &model_->executor_->schedule() : nullptr),
       identity_(std::move(identity)) {
   if ((mode != core::SessionMode::kAutoregressive &&
        mode != core::SessionMode::kSpeculative) ||
@@ -463,11 +464,9 @@ gufo::mem::Region* ContinuationAdapter::KvRegion(
   const bool pooled = component.part == ContinuationPart::kPooledKeys;
   if (component.part != ContinuationPart::kKey && !value && !pooled)
     return nullptr;
-  // Per attention layer, in layer order: keys and values, and pooled keys.
-  const auto& config = model_->config();
-  std::size_t layers = 0;
-  for (std::uint32_t layer = 0; layer < component.layer; ++layer)
-    layers += !config.IsLinearLayer(layer);
+  // Per attention slot, in slot order: keys and values, and pooled keys.
+  const std::size_t layers =
+      native.schedule_->AttentionOrdinal(component.layer);
   if (pooled)
     return layers < native.pooled_regions_.size()
                ? native.pooled_regions_[layers].get()

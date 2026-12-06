@@ -1386,6 +1386,83 @@ void CheckChainedPasses() {
     throw std::runtime_error("chained GDN sequence did not flush");
 }
 
+/// ApplyGdnChainsChunked and RestoreGdnLayersChunked launch at most `chunk`
+/// layers at a time: every byte of every layer's state and history matches
+/// the unchunked launch (one launch of up to kMax layers) and, past kMax
+/// layers, the launches of one layer each.
+void CheckChunkedGathers() {
+  const std::size_t state_count = std::size_t{kVHeads} * kDim * kDim;
+  const std::size_t conv_count = std::size_t{kKernel - 1} * kChannels;
+  const std::size_t row_floats =
+      q::GdnRollbackRowFloats(1, kKHeads, kVHeads, kDim);
+  const std::size_t ring_floats = q::kGdnChainSlots * row_floats;
+  constexpr std::uint32_t kRows = 7;  // RollbackRows: full row 0, then updates
+  constexpr std::uint32_t kKeep = 5;
+  const std::size_t rows_floats = state_count + (kRows - 1) * row_floats;
+  constexpr int kMax = q::GdnChainLayers::kMax;
+  static_assert(q::GdnRestoreLayers::kMax == kMax);
+  for (const std::uint32_t layers : {13U, std::uint32_t{kMax} + 5}) {
+    const auto states =
+        MakeValues(std::size_t{layers} * state_count, 0xC4A1U + layers, 0.1F);
+    const auto convs =
+        MakeValues(std::size_t{layers} * conv_count, 0xC0DEU + layers, 1.0F);
+    const auto rings =
+        MakeValues(std::size_t{layers} * ring_floats, 0x417EU + layers, 0.5F);
+    const auto snapshots =
+        MakeValues(std::size_t{layers} * rows_floats, 0x5A7EU + layers, 0.1F);
+    const auto history =
+        MakeValues(std::size_t{layers} * conv_count, 0x4157U + layers, 1.0F);
+    HipBuffer<float> d_state(states.size()), d_conv(convs.size()),
+        d_ring(rings.size()), d_rows(snapshots.size()),
+        d_history(history.size());
+    Upload(&d_ring, rings);
+    Upload(&d_rows, snapshots);
+    Upload(&d_history, history);
+    std::vector<q::GdnChainEntry> chains(layers);
+    std::vector<q::GdnRestoreEntry> restores(layers);
+    for (std::size_t l = 0; l < layers; ++l) {
+      float* state = d_state.get() + l * state_count;
+      chains[l] = {state, d_ring.get() + l * ring_floats};
+      q::RollbackRows rows;
+      float* at = d_rows.get() + l * rows_floats;
+      rows.rows[0] = at;
+      at += state_count;
+      for (std::uint32_t r = 1; r < kRows; ++r, at += row_floats)
+        rows.rows[r] = at;
+      restores[l] = {state, rows, d_conv.get() + l * conv_count,
+                     d_history.get() + l * conv_count};
+    }
+    const auto run = [&](int chunk) {
+      Upload(&d_state, states);
+      q::ApplyGdnChainsChunked(chains, q::kGdnChainSlots - 3, 9, kKHeads,
+                               kVHeads, nullptr, chunk);
+      CheckHip(hipDeviceSynchronize(), "chunked chains");
+      auto bytes = Download(&d_state, states.size());
+      Upload(&d_state, states);
+      Upload(&d_conv, convs);
+      if (!q::RestoreGdnLayersChunked(restores, kKeep, kKHeads, kVHeads,
+                                      static_cast<std::uint32_t>(conv_count),
+                                      nullptr, chunk))
+        throw std::runtime_error("chunked GDN restore refused");
+      CheckHip(hipDeviceSynchronize(), "chunked restore");
+      const auto restored = Download(&d_state, states.size());
+      const auto restored_conv = Download(&d_conv, convs.size());
+      bytes.insert(bytes.end(), restored.begin(), restored.end());
+      bytes.insert(bytes.end(), restored_conv.begin(), restored_conv.end());
+      return bytes;
+    };
+    const auto reference = run(layers <= kMax ? kMax : 1);
+    for (const int chunk : {kMax, 6, 1}) {
+      const auto bytes = run(chunk);
+      if (std::memcmp(bytes.data(), reference.data(),
+                      bytes.size() * sizeof(float)) != 0)
+        throw std::runtime_error("chunked GDN gathers changed state, layers " +
+                                 std::to_string(layers) + " chunk " +
+                                 std::to_string(chunk));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1412,6 +1489,7 @@ int main() {
           CheckPendingRollback(8, keep, second, fused);
     CheckPendingRollback(3, 2, 2, true);
     CheckChainedPasses();
+    CheckChunkedGathers();
     for (const auto mode :
          {SplitOutput::kF32, SplitOutput::kHalf, SplitOutput::kQ8})
       CheckSplitPasses(99, mode, {1U, 7U, 8U, 9U, 40U});

@@ -1,10 +1,12 @@
 # The shared qwen4exp engine. Built only when a model extension links it.
 
-# HIP-free parts: continuation layout and disk-cache identity, bench YaRN.
+# HIP-free parts: continuation layout and disk-cache identity, bench YaRN,
+# the executor's visit schedule.
 add_library(gufo_qwen_qwen4exp_engine_host STATIC EXCLUDE_FROM_ALL
   bench_yarn.cpp
   continuation_identity.cpp
-  continuation_layout.cpp)
+  continuation_layout.cpp
+  visit_schedule.cpp)
 target_include_directories(gufo_qwen_qwen4exp_engine_host PUBLIC
   ${PROJECT_SOURCE_DIR})
 target_link_libraries(gufo_qwen_qwen4exp_engine_host PUBLIC

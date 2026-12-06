@@ -436,6 +436,7 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   checkpoint->state.reset(new Session);
   auto& view = *checkpoint->state;
   view.owner_ = this;
+  view.schedule_ = source.schedule_;
   view.max_context_ = source.max_context_;
   view.index_capacity_ = source.index_capacity_;
   view.position_ = source.position_ + prefix;
@@ -634,6 +635,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->model_ = &model;
   e->ngram_ = ngram;
   e->options_ = options;
+  e->schedule_ = VisitSchedule::Identity(model.config());
   e->options_.max_batch = std::max<std::uint32_t>(1, options.max_batch);
   e->narrow_batch_ =
       options.narrow_batch == 0
@@ -1265,8 +1267,9 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   // rows. Afterwards only an incomplete block precedes the current batch.
   // Completed block keys remain in block_k; their raw rows are dead.
   s->index_capacity_ = IndexerCapacity(c, options_.max_batch, max_context);
-  s->linear_.resize(c.num_layers);
-  s->attention_.resize(c.num_layers);
+  s->schedule_ = &schedule_;
+  s->linear_.resize(schedule_.num_slots());
+  s->attention_.resize(schedule_.num_slots());
   // K/V keeps a fixed address for the whole context, backed by pages as
   // positions are written (EnsureKv); the account charges them to the
   // shared state budget (#715), and its margin covers the tile EnsureKv
@@ -1279,9 +1282,9 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   const auto& state = *s->state_;
   s->account_ = state.account();
   s->allocated_bytes_ = state.allocated_bytes();
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+  for (std::uint32_t il = 0; il < schedule_.num_slots(); ++il) {
     const auto& ids = layout.layers[il];
-    if (c.IsLinearLayer(il)) {
+    if (schedule_.SlotLinear(il)) {
       auto& l = s->linear_[il];
       l.conv_state = state.data<float>(ids.conv);
       l.state = state.data<float>(ids.state);
@@ -1430,8 +1433,7 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
   const auto& c = config();
   const std::size_t conv =
       std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
-  const std::size_t linear =
-      c.num_layers - c.num_layers / c.full_attention_interval;
+  const std::size_t linear = schedule_.LinearSlots();
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   session.rollback_allocations_.reserve(depth);
@@ -1447,8 +1449,8 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
     session.rollback_allocations_.push_back(allocation);
     session.rollback_bytes_ += bytes;
     auto* next = allocation;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-      if (!c.IsLinearLayer(il))
+    for (std::uint32_t il = 0; il < schedule_.num_slots(); ++il) {
+      if (!schedule_.SlotLinear(il))
         continue;
       session.linear_[il].conv_snapshots.rows[row] = next;
       next += conv;
@@ -1489,17 +1491,16 @@ bool Executor::UploadRollbackTable(Session& session,
                                    std::string* error_msg) const {
   // The rows' addresses for GdnPending, which captured graphs read at run
   // time: a graph recorded before these rows existed still finds them.
-  const auto& c = config();
+  const std::uint32_t slots = schedule_.num_slots();
   if (session.rollback_table_ == nullptr &&
-      !Check(hip::AllocateDevice(
-                 &session.rollback_table_,
-                 2 * std::size_t{c.num_layers} * sizeof(RollbackRows)),
+      !Check(hip::AllocateDevice(&session.rollback_table_,
+                                 2 * std::size_t{slots} * sizeof(RollbackRows)),
              "rollback table", error_msg))
     return false;
-  std::vector<RollbackRows> table(2 * std::size_t{c.num_layers});
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+  std::vector<RollbackRows> table(2 * std::size_t{slots});
+  for (std::uint32_t il = 0; il < slots; ++il) {
     table[il] = session.linear_[il].state_snapshots;
-    table[c.num_layers + il] = session.linear_[il].conv_snapshots;
+    table[slots + il] = session.linear_[il].conv_snapshots;
   }
   return Check(hipMemcpyAsync(session.rollback_table_, table.data(),
                               table.size() * sizeof(RollbackRows),
@@ -1519,8 +1520,8 @@ std::size_t Executor::WideSegmentFloats() const {
   constexpr std::uint32_t kRows =
       static_cast<std::uint32_t>(sizeof(RollbackRows::rows) / sizeof(float*));
   std::size_t floats = ple * (kRows + 1);
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    if (!c.IsLinearLayer(il))
+  for (std::uint32_t il = 0; il < schedule_.num_slots(); ++il) {
+    if (!schedule_.SlotLinear(il))
       continue;
     floats += conv * (kRows + 1) + full;
     for (std::uint32_t row = 0; row < kRows; ++row)
@@ -1554,13 +1555,14 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
       return false;
     wide_allocations_.push_back(allocation);
     WideSegment seg;
-    seg.conv.resize(c.num_layers);
-    seg.state.resize(c.num_layers);
-    seg.conv_start.resize(c.num_layers, nullptr);
-    seg.state_start.resize(c.num_layers, nullptr);
+    const std::uint32_t slots = schedule_.num_slots();
+    seg.conv.resize(slots);
+    seg.state.resize(slots);
+    seg.conv_start.resize(slots, nullptr);
+    seg.state_start.resize(slots, nullptr);
     auto* next = allocation;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-      if (!c.IsLinearLayer(il))
+    for (std::uint32_t il = 0; il < slots; ++il) {
+      if (!schedule_.SlotLinear(il))
         continue;
       seg.conv_start[il] = next;
       next += conv;
@@ -1658,10 +1660,11 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
     ids.block_k = state.Whole(pooled);
     return ids;
   };
-  layout.layers.resize(c.num_layers);
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+  // One entry per state slot, declared in ascending slot order.
+  layout.layers.resize(schedule_.num_slots());
+  for (std::uint32_t il = 0; il < schedule_.num_slots(); ++il) {
     auto& ids = layout.layers[il];
-    if (c.IsLinearLayer(il)) {
+    if (schedule_.SlotLinear(il)) {
       ids.conv = state.Fixed(std::size_t{c.ssm_conv_kernel - 1} *
                              c.SsmConvChannels() * sizeof(float));
       ids.state = state.Fixed(std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim *
@@ -1699,8 +1702,7 @@ std::size_t Executor::RollbackBytes(std::uint32_t depth) const noexcept {
   if (depth == 0)
     return 0;
   const auto& c = config();
-  const std::size_t attention = c.num_layers / c.full_attention_interval;
-  const std::size_t linear = c.num_layers - attention;
+  const std::size_t linear = schedule_.LinearSlots();
   const std::size_t conv =
       std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
   const std::size_t state =
@@ -1739,7 +1741,7 @@ std::size_t Executor::DeferredScratchBytes() const {
                                 std::min(8U, options_.max_logit_rows) *
                                 c.vocab_size * sizeof(float)
                           : 0;
-  const auto linear = c.num_layers - c.num_layers / c.full_attention_interval;
+  const auto linear = schedule_.LinearSlots();
   const auto conv = std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
   const auto state =
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;

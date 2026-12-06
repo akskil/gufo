@@ -24,6 +24,14 @@ set_tests_properties(qwen4exp.continuation_layout PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_continuation_layout_test)
 
+add_executable(qwen4exp_visit_schedule_test visit_schedule_test.cpp)
+target_include_directories(qwen4exp_visit_schedule_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_visit_schedule_test PRIVATE gufo_qwen_qwen4exp_engine_host)
+add_test(NAME qwen4exp.visit_schedule COMMAND qwen4exp_visit_schedule_test)
+set_tests_properties(qwen4exp.visit_schedule PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_visit_schedule_test)
+
 add_executable(qwen4exp_ngram_test ngram_test.cpp)
 target_include_directories(qwen4exp_ngram_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_ngram_test PRIVATE gufo_qwen_qwen4exp_model)

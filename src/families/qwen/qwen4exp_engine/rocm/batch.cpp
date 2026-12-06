@@ -962,17 +962,18 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
 
 bool Executor::ForwardBatch(std::span<const BatchItem> items,
                             std::string* error) const {
-  return ForwardBatchImpl(items, false, error);
+  return ForwardBatchImpl(schedule_, items, false, error);
 }
 
 bool Executor::ForwardWide(Session& session,
                            std::span<const std::int32_t> tokens,
                            std::string* error) const {
   const BatchItem item{&session, tokens, true};
-  return ForwardBatchImpl(std::span(&item, 1), true, error);
+  return ForwardBatchImpl(schedule_, std::span(&item, 1), true, error);
 }
 
-bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
+bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
+                                std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
   selected_logits_ = nullptr;
   wide_rows_ = 0;
@@ -1016,6 +1017,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
             item.session->max_context_) {
       return Fail(error, "invalid session or chain in decode batch");
     }
+    // One layer loop serves every chain: all must walk this schedule.
+    if (item.session->schedule_ != &schedule)
+      return Fail(error, "decode batch session has another visit schedule");
     if (!EnsureKv(*item.session,
                   item.session->position_ +
                       static_cast<std::uint32_t>(item.tokens.size()),
@@ -1141,8 +1145,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     }
   }
   if (batch_gdn) {
-    const std::size_t bytes =
-        std::size_t{c.num_layers} * kBatchSessions * sizeof(GdnBatchItem);
+    const std::size_t bytes = std::size_t{schedule.num_slots()} *
+                              kBatchSessions * sizeof(GdnBatchItem);
     if ((batch_gdn_host_ == nullptr &&
          !Check(host_allocations_.Allocate(&batch_gdn_host_, bytes,
                                            hipHostMallocMapped),
@@ -1240,9 +1244,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     }
     const auto& layers = model_->layers();
     bool normed = false;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    // Weights come from the visit's layer, recurrent and KV state (and the
+    // mapped GDN descriptors) from its slot.
+    for (std::uint32_t vi = 0; vi < schedule.size(); ++vi) {
       if (!AnyActive(items))
         return true;
+      const std::uint32_t il = schedule[vi].layer;
+      const std::uint32_t slot = schedule[vi].slot;
       const auto& l = layers[il];
       if (c.IsPleLayer(il) && !WaitPle(error))
         return false;
@@ -1280,7 +1288,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
                       rows, error))
         return false;
-      if (dflash2())
+      if (dflash2() && schedule[vi].pass == 0)
         CaptureDflash(il, base.res, rows, false, {});
       if (l.linear) {
         if ((!l.ssm_in.empty()
@@ -1335,22 +1343,22 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                           sizeof(float);
           for (std::size_t s = 0; s < segs.size(); ++s) {
             UseScratch(RowScratch(base, segs[s].offset));
-            auto state = session.linear_[il];
+            auto state = session.linear_[slot];
             if (s != 0) {
               // Keep the segment's starting state for a rollback that keeps
               // every row before it; its own rows snapshot the later ones.
               auto& seg = wide_segments_[s - 1];
-              if (!Check(hipMemcpyAsync(seg.conv_start[il], state.conv_state,
+              if (!Check(hipMemcpyAsync(seg.conv_start[slot], state.conv_state,
                                         conv_bytes, hipMemcpyDeviceToDevice,
                                         stream_),
                          error) ||
-                  !Check(hipMemcpyAsync(seg.state_start[il], state.state,
+                  !Check(hipMemcpyAsync(seg.state_start[slot], state.state,
                                         state_bytes, hipMemcpyDeviceToDevice,
                                         stream_),
                          error))
                 return false;
-              state.conv_snapshots = seg.conv[il];
-              state.state_snapshots = seg.state[il];
+              state.conv_snapshots = seg.conv[slot];
+              state.state_snapshots = seg.state[slot];
             }
             if (!LinearAttention(l, state, s_.mixed, s_.block_out,
                                  segs[s].count, true, error, true, false))
@@ -1358,8 +1366,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
           }
         } else if (l.linear) {
           if (batch_gdn) {
-            const auto& state = session.linear_[il];
-            batch_gdn_host_[il * kBatchSessions + i] = {
+            const auto& state = session.linear_[slot];
+            batch_gdn_host_[slot * kBatchSessions + i] = {
                 l.ssm_in.empty() ? view.qkv : view.qkvz,
                 l.ssm_in.empty() ? view.z : view.qkvz + c.SsmConvChannels(),
                 view.alpha_beta, state.conv_state,
@@ -1377,7 +1385,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                     : nullptr,
                 chains[i]};
             gdn_active |= 1U << i;
-          } else if (!LinearAttention(l, session.linear_[il], s_.mixed,
+          } else if (!LinearAttention(l, session.linear_[slot], s_.mixed,
                                       s_.block_out, n, item.speculative, error,
                                       true, false)) {
             return false;
@@ -1393,7 +1401,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
             const auto pool = seg.sparse && seg.complete > seg.blocks
                                   ? seg.complete - seg.blocks
                                   : 0;
-            if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out,
+            if (!Attention(l, session.attention_[slot], s_.mixed, s_.block_out,
                            seg.count, seg.position, seg.first_block, seg.start,
                            pool, session.max_context_, seg.sparse, error, false,
                            true, false))
@@ -1404,7 +1412,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                 ? complete[i] - session.blocks_
                                 : 0;
           UseYarn(session);
-          if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
+          if (!Attention(l, session.attention_[slot], s_.mixed, s_.block_out, n,
                          &session.control_->position, &session.control_->blocks,
                          session.position_, pool, session.max_context_,
                          sparse[i], error, false, true, false)) {
@@ -1413,7 +1421,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         }
       }
       if (l.linear && batch_gdn && gdn_active != 0) {
-        const auto offset = il * kBatchSessions;
+        const auto offset = slot * kBatchSessions;
         if (!GatedDeltaNetBatch(
                 batch_gdn_ + offset, items.size(), max_tokens, gdn_active,
                 l.ssm_in.empty() ? c.SsmConvChannels() : l.ssm_in.rows,
@@ -1448,10 +1456,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
       if (!MoeBatch(l, base.mixed, base.block_out, rows, error))
         return false;
+      // The next visit's mixer norm only at a boundary the schedule fuses
+      // and not before a PLE layer; the head's after the last visit.
       const float* next_norm =
-          il + 1 < c.num_layers
-              ? (c.IsPleLayer(il + 1) ? nullptr
-                                      : layers[il + 1].hc_attn.norm.f32())
+          vi + 1 < schedule.size()
+              ? (!schedule.FusesNext(vi) || c.IsPleLayer(schedule[vi + 1].layer)
+                     ? nullptr
+                     : layers[schedule[vi + 1].layer].hc_attn.norm.f32())
               : model_->hc_head().norm.f32();
       UseScratch(base);
       CombineBatch(base.res, next_norm, rows);

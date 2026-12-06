@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <gufo/ext/sampling.hpp>
+#include <span>
 
 #include "src/families/qwen/hip_common/rope.hpp"
 #include "src/families/qwen/qwen4exp_kernels/hc_mix.hpp"
@@ -54,6 +55,23 @@ struct GdnRestoreLayers {
 bool RestoreGdnLayers(const GdnRestoreLayers& layers, std::uint32_t keep,
                       std::uint32_t k_heads, std::uint32_t v_heads,
                       std::uint32_t conv_elems, hipStream_t stream);
+/// One layer's inputs of RestoreGdnLayersChunked.
+struct GdnRestoreEntry {
+  float* state;
+  RollbackRows rows;
+  float* conv;
+  const float* conv_src;
+};
+/// RestoreGdnLayers over any number of layers, in order, in launches of at
+/// most `chunk` (clamped to 1..GdnRestoreLayers::kMax) layers. Each grid
+/// row reads and writes only its own layer, so the split changes no byte.
+/// False, with nothing queued, when RestoreGdnLayers would refuse any of
+/// them; the caller then restores the layers one by one.
+bool RestoreGdnLayersChunked(std::span<const GdnRestoreEntry> layers,
+                             std::uint32_t keep, std::uint32_t k_heads,
+                             std::uint32_t v_heads, std::uint32_t conv_elems,
+                             hipStream_t stream,
+                             int chunk = GdnRestoreLayers::kMax);
 
 /// Deferred recurrent-state writes of the fused decode route. A layer's
 /// state is the one in memory followed by `rows` update rows (keys, decays,
@@ -85,6 +103,19 @@ struct GdnChainLayers {
 void ApplyGdnChains(const GdnChainLayers& layers, std::uint32_t start,
                     std::uint32_t rows, std::uint32_t k_heads,
                     std::uint32_t v_heads, hipStream_t stream);
+/// One layer's chain of ApplyGdnChainsChunked.
+struct GdnChainEntry {
+  float* state;
+  const float* ring;
+};
+/// ApplyGdnChains over any number of layers, in order, in launches of at
+/// most `chunk` (clamped to 1..GdnChainLayers::kMax) layers. Each grid row
+/// reads and writes only its own layer, so the split changes no byte.
+void ApplyGdnChainsChunked(std::span<const GdnChainEntry> layers,
+                           std::uint32_t start, std::uint32_t rows,
+                           std::uint32_t k_heads, std::uint32_t v_heads,
+                           hipStream_t stream,
+                           int chunk = GdnChainLayers::kMax);
 
 void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,

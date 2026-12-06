@@ -31,6 +31,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
+#include "src/families/qwen/qwen4exp_engine/visit_schedule.hpp"
 #include "src/families/qwen/qwen4exp_kernels/qwen4exp_ops.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
@@ -229,6 +230,10 @@ private:
   float yarn_factor_{1.0F};
   YarnRope yarn_rope_{};
   ContinuationHooks* continuation_hooks_{nullptr};
+  /// The executor's schedule this session was created under. linear_ and
+  /// attention_ have one entry per state slot of it (only the entries of
+  /// the slot's kind are set).
+  const VisitSchedule* schedule_{nullptr};
   std::vector<LinearState> linear_;
   std::vector<AttentionState> attention_;
   float* ple_history_{nullptr};  ///< [PleConvHistory()][hc_dim]
@@ -279,8 +284,8 @@ private:
   std::function<bool()> is_cancelled_;
   std::vector<float*> rollback_allocations_;
   std::uint32_t rollback_depth_{0};
-  /// Device copy of every layer's state_snapshots, then conv_snapshots
-  /// ([2][num_layers]), which GdnPending reads; updated as rows are added.
+  /// Device copy of every slot's state_snapshots, then conv_snapshots
+  /// ([2][num_slots]), which GdnPending reads; updated as rows are added.
   RollbackRows* rollback_table_{nullptr};
   void TrimRollback(std::uint32_t depth) noexcept;
   mutable std::shared_ptr<SnapshotRegistry> snapshots_;
@@ -493,12 +498,13 @@ public:
       std::span<PrefillCheckpoint* const> checkpoints = {},
       std::span<const std::int32_t> next = {}) const;
 
-  /// Layer boundaries for splitting a prefill pass into at most `groups`
-  /// groups of about equal depth, never before the PLE layer has read its
-  /// n-gram rows: its table read uses buffers a decode would reuse.
+  /// Visit boundaries (layer boundaries in the stock walk) for splitting a
+  /// prefill pass into at most `groups` groups of about equal depth, never
+  /// before the PLE layer has read its n-gram rows: its table read uses
+  /// buffers a decode would reuse.
   [[nodiscard]] std::vector<std::uint32_t> LayerHookBoundaries(
       std::size_t groups) const;
-  /// During kPrefill passes, after each layer in `after_layers` (ascending,
+  /// During kPrefill passes, after each visit in `after_layers` (ascending,
   /// from LayerHookBoundaries), call `between` with the pass's cross-layer
   /// rows parked and its deferred work set aside. `between` may decode other
   /// sessions; every layer of the pass keeps its unsplit arithmetic. An
@@ -695,6 +701,10 @@ public:
   [[nodiscard]] const Config& config() const noexcept {
     return model_->config();
   }
+  /// The walk every pass takes and the state slots sessions hold.
+  [[nodiscard]] const VisitSchedule& schedule() const noexcept {
+    return schedule_;
+  }
   [[nodiscard]] std::uint32_t max_batch() const noexcept {
     return options_.max_batch;
   }
@@ -764,9 +774,10 @@ private:
   /// Visits every device region of a snapshot in payload order with
   /// (device pointer or null when sizing, payload offset, bytes, name).
   /// Returns the payload size, or 0 once a visit failed.
+  /// State slots are walked in ascending order, their kind from schedule_.
   template<typename Visit>
-  static std::uint64_t WalkSnapshot(const SnapshotHeader& h,
-                                    const Session* session, Visit&& visit);
+  std::uint64_t WalkSnapshot(const SnapshotHeader& h, const Session* session,
+                             Visit&& visit) const;
 
   /// An activation batch quantized once for the decode GEMVs; `data` is
   /// null when the batch is wide enough for the tiled path.
@@ -952,11 +963,14 @@ private:
   bool DefaultMtpHead(const DeviceMixer& head, const float* res, bool token,
                       bool candidates, const Session* draft,
                       std::string* error_msg) const;
-  /// Enqueues one trunk batch (control and token upload through logits).
-  bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
+  /// Enqueues visits [first_visit, end_visit) of `schedule` for one trunk
+  /// batch: the first one uploads control and tokens, the last one ends
+  /// with the logits.
+  bool ForwardBody(Session& session, const VisitSchedule& schedule,
+                   std::uint32_t n, std::uint32_t n_logits,
                    bool download_logits, bool speculative, bool sparse,
                    std::uint32_t start_pos, std::uint32_t pool_grid,
-                   std::uint32_t first_layer, std::uint32_t end_layer,
+                   std::uint32_t first_visit, std::uint32_t end_visit,
                    std::string* error_msg,
                    std::span<PrefillCheckpoint* const> checkpoints = {},
                    bool embeddings_ready = false) const;
@@ -994,6 +1008,8 @@ private:
   const DeviceModel* model_{nullptr};
   NgramTable* ngram_{nullptr};
   Options options_;
+  /// Set once by Create; never changes while sessions exist.
+  VisitSchedule schedule_;
 
   // Stages (stages.hpp). GGUF projections never reach them; tensors with a
   // format_state go through Linear / LinearGroup.
@@ -1015,9 +1031,10 @@ private:
   [[nodiscard]] GdnPending PendingFor(const Session::LinearState& s) const {
     if (gdn_keep_ == nullptr)
       return {};
-    const auto il = static_cast<std::size_t>(&s - gdn_layers_);
-    return {gdn_keep_, gdn_table_ + il, gdn_table_ + config().num_layers + il,
-            gdn_chain_, gdn_chain_ != nullptr ? s.ring : nullptr};
+    const auto slot = static_cast<std::size_t>(&s - gdn_layers_);
+    return {gdn_keep_, gdn_table_ + slot,
+            gdn_table_ + schedule_.num_slots() + slot, gdn_chain_,
+            gdn_chain_ != nullptr ? s.ring : nullptr};
   }
   [[nodiscard]] bool UploadRollbackTable(Session& session,
                                          std::string* error_msg) const;
@@ -1234,8 +1251,9 @@ private:
   mutable float* batch_logits_{nullptr};
   mutable Session::Control* batch_controls_{nullptr};
   mutable MtpCandidateLogits* batch_candidates_host_{nullptr};
-  // Mapped descriptors, one slice per layer: GPU reads cannot race the host
-  // preparing the next layer. ForwardBatch drains before reusing this table.
+  // Mapped descriptors, one slice per state slot: GPU reads cannot race the
+  // host preparing the next visit. ForwardBatch drains before reusing this
+  // table.
   mutable GdnBatchItem* batch_gdn_host_{nullptr};
   mutable GdnBatchItem* batch_gdn_{nullptr};
   mutable std::uint32_t batch_rows_{0};
@@ -1245,10 +1263,10 @@ private:
   /// its start (restored when every row before it is kept) and its own
   /// snapshot rows.
   struct WideSegment {
-    std::vector<RollbackRows> conv;   ///< per layer, linear layers only
-    std::vector<RollbackRows> state;  ///< per layer, linear layers only
-    std::vector<float*> conv_start;   ///< per layer
-    std::vector<float*> state_start;  ///< per layer
+    std::vector<RollbackRows> conv;   ///< per slot, linear slots only
+    std::vector<RollbackRows> state;  ///< per slot, linear slots only
+    std::vector<float*> conv_start;   ///< per slot
+    std::vector<float*> state_start;  ///< per slot
     RollbackRows ple;
     float* ple_start{nullptr};
   };
@@ -1266,7 +1284,8 @@ private:
   _Float16* dflash_wide_{nullptr};
   mutable std::array<DflashFeatures, 2> dflash_last_{};
   /// Captures layer `il`'s input features of an n-row pass in `res` when
-  /// `il` is a DFlash2 layer (call after its attention mixer): a prompt
+  /// `il` is a DFlash2 layer (call after its attention mixer, on the layer's
+  /// pass-0 visit only): a prompt
   /// pass (`wide`) its windows ending at its end and at each checkpoint,
   /// others all rows.
   void CaptureDflash(std::uint32_t il, const float* res, std::uint32_t n,
@@ -1276,7 +1295,9 @@ private:
   mutable std::vector<std::vector<sampling::LogitCandidate>> wide_candidates_;
   bool EnsureWideSegments(std::uint32_t segments, std::string* error) const;
   [[nodiscard]] std::size_t WideSegmentFloats() const;
-  bool ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
+  /// Every item's session must have been created under `schedule`.
+  bool ForwardBatchImpl(const VisitSchedule& schedule,
+                        std::span<const BatchItem> items, bool wide,
                         std::string* error) const;
   mutable const float* selected_logits_{nullptr};
   [[nodiscard]] const float* VerificationLogits() const {

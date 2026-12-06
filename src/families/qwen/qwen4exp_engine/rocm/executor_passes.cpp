@@ -309,14 +309,17 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                             (std::uint64_t{logits != nullptr} << 34) |
                             (std::uint64_t{chain} << 36);
   // PLE first consumes the disk rows at its injection layer. Queue the
-  // preceding layers before waiting, including on captured graph replay.
+  // preceding visits before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
-  const std::uint32_t first_layer =
-      graph && c.ple_layer > 0 ? static_cast<std::uint32_t>(c.ple_layer) : 0;
-  if (first_layer > 0) {
+  const VisitSchedule& schedule = schedule_;
+  const std::uint32_t first_visit =
+      graph && c.ple_layer > 0
+          ? schedule.FirstVisit(static_cast<std::uint32_t>(c.ple_layer))
+          : 0;
+  if (first_visit > 0) {
     const auto prefix = [&] {
-      return ForwardBody(session, n, 0, false, speculative, sparse, start_pos,
-                         graph_pool_grid, 0, first_layer, error_msg);
+      return ForwardBody(session, schedule, n, 0, false, speculative, sparse,
+                         start_pos, graph_pool_grid, 0, first_visit, error_msg);
     };
     constexpr std::uint64_t kPrefixKey = std::uint64_t{1} << 35;
     if (!Run(session, key | kPrefixKey, graph, prefix, error_msg, false)) {
@@ -324,10 +327,10 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     }
   }
   const auto body = [&] {
-    return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
-                       sparse, start_pos, graph ? graph_pool_grid : pool_grid,
-                       first_layer, c.num_layers, error_msg, checkpoints,
-                       graph);
+    return ForwardBody(session, schedule, n, n_logits, logits != nullptr,
+                       speculative, sparse, start_pos,
+                       graph ? graph_pool_grid : pool_grid, first_visit,
+                       schedule.size(), error_msg, checkpoints, graph);
   };
   // The prefix is already queued. Wait once before the suffix so recording
   // its graph can reuse these pinned rows while the eager pass executes.
@@ -371,17 +374,19 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
 std::vector<std::uint32_t> Executor::LayerHookBoundaries(
     std::size_t groups) const {
   const Config& c = config();
-  // The pass reads its PLE rows at that layer; until then the table read's
-  // pinned buffers belong to it.
+  // The pass reads its PLE rows at that layer's visit; until then the table
+  // read's pinned buffers belong to it.
+  const std::uint32_t visits = schedule_.size();
   const std::uint32_t first =
-      c.ple_layer >= 0 ? static_cast<std::uint32_t>(c.ple_layer) : 0;
+      c.ple_layer >= 0
+          ? schedule_.FirstVisit(static_cast<std::uint32_t>(c.ple_layer))
+          : 0;
   std::vector<std::uint32_t> after;
   for (std::size_t k = 1; k < groups; ++k) {
-    const auto layer =
-        static_cast<std::uint32_t>(k * c.num_layers / groups) - 1;
-    if (layer >= first && layer + 1 < c.num_layers &&
-        (after.empty() || after.back() != layer))
-      after.push_back(layer);
+    const auto visit = static_cast<std::uint32_t>(k * visits / groups) - 1;
+    if (visit >= first && visit + 1 < visits &&
+        (after.empty() || after.back() != visit))
+      after.push_back(visit);
   }
   return after;
 }
@@ -564,17 +569,17 @@ void Executor::CaptureDflash(
   dflash_last_[wide ? 1 : 0] = f;
 }
 
-bool Executor::ForwardBody(Session& session, std::uint32_t n,
-                           std::uint32_t n_logits, bool download_logits,
-                           bool speculative, bool sparse,
+bool Executor::ForwardBody(Session& session, const VisitSchedule& schedule,
+                           std::uint32_t n, std::uint32_t n_logits,
+                           bool download_logits, bool speculative, bool sparse,
                            std::uint32_t start_pos, std::uint32_t pool_grid,
-                           std::uint32_t first_layer, std::uint32_t end_layer,
+                           std::uint32_t first_visit, std::uint32_t end_visit,
                            std::string* error_msg,
                            std::span<PrefillCheckpoint* const> checkpoints,
                            bool embeddings_ready) const {
   UseYarn(session);
   const Config& c = config();
-  if (first_layer == 0) {
+  if (first_visit == 0) {
     if (!Check(hipMemcpyAsync(session.control_, control_host_,
                               sizeof(Session::Control), hipMemcpyHostToDevice,
                               stream_),
@@ -594,9 +599,16 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   for (const auto* checkpoint : checkpoints)
     pass_rows.tokens[pass_rows.count++] = checkpoint->tokens;
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
-  for (std::uint32_t il = first_layer; il < end_layer; ++il) {
+  // Weights come from the visit's layer, recurrent and KV state from its
+  // slot; "next" is the next visit.
+  for (std::uint32_t vi = first_visit; vi < end_visit; ++vi) {
     if (!session.CheckCancellation(error_msg))
       return false;
+    const std::uint32_t il = schedule[vi].layer;
+    const std::uint32_t slot = schedule[vi].slot;
+    const bool last_visit = vi + 1 == schedule.size();
+    const DeviceLayer* next_layer =
+        last_visit ? nullptr : &layers[schedule[vi + 1].layer];
     const DeviceLayer* view = &layers[il];
     if (prompt_layer_hook_ && prefill_phase &&
         !PromptLayer(il, n, &view, error_msg))
@@ -620,48 +632,51 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     // The mixer settled the residual (a decode pass's last combine runs in
     // it): the drafter's features of this layer's input.
-    if (dflash2())
+    if (dflash2() && schedule[vi].pass == 0)
       CaptureDflash(il, s_.res, n, prefill_phase, checkpoints);
-    // The last target layer's query outputs have no later cache consumer.
+    // The last visit's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
     const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
-                                il + 1 == c.num_layers && n_logits == 1 &&
+                                last_visit && n_logits == 1 &&
                                 checkpoints.empty();
     if (l.linear) {
       GdnCheckpoint capture;
       for (const auto* checkpoint : checkpoints) {
-        capture.state[capture.count] = checkpoint->state->linear_[il].state;
+        capture.state[capture.count] = checkpoint->state->linear_[slot].state;
         capture.history[capture.count] =
-            checkpoint->state->linear_[il].conv_state;
+            checkpoint->state->linear_[slot].conv_state;
         capture.tokens[capture.count++] = checkpoint->tokens;
       }
-      if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
+      if (!LinearAttention(l, session.linear_[slot], s_.mixed, s_.block_out, n,
                            speculative, error_msg, false, true, capture)) {
         return false;
       }
-    } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
-                          &session.control_->position,
+    } else if (!Attention(l, session.attention_[slot], s_.mixed, s_.block_out,
+                          n, &session.control_->position,
                           &session.control_->blocks, start_pos, pool_grid,
                           session.max_context_, sparse, error_msg,
                           last_attention, false, true, pass_rows)) {
       return false;
     }
 
-    const float* next_norm =
-        il + 1 < c.num_layers
-            ? (c.IsPleLayer(il + 1) ? nullptr
-                                    : layers[il + 1].hc_attn.norm.f32())
-            : nullptr;
+    // The combine closing this visit leaves the next visit's mixer norm,
+    // and may join that mixer, only where the schedule fuses the boundary
+    // (and not before a PLE layer, which first injects its rows).
+    const bool fuse = schedule.FusesNext(vi);
+    const float* next_norm = fuse ? (c.IsPleLayer(schedule[vi + 1].layer)
+                                         ? nullptr
+                                         : next_layer->hc_attn.norm.f32())
+                                  : nullptr;
     const float* next_inject =
-        next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
+        next_norm != nullptr ? InjectWeights(next_layer->hc_attn) : nullptr;
     // Cache updates precede the FFN. Without MTP, only requested head rows
     // and each checkpoint's frontier row consume the final layer's residual.
     // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
     const auto needed = std::max(96U, n_logits);
-    const auto skipped = prefill_phase && !session.mtp_enabled_ &&
-                                 il + 1 == c.num_layers && n > needed
-                             ? (n - needed) / 128 * 128
-                             : 0U;
+    const auto skipped =
+        prefill_phase && !session.mtp_enabled_ && last_visit && n > needed
+            ? (n - needed) / 128 * 128
+            : 0U;
     const auto finish = [&](std::uint32_t rows) {
       defer_residual_ =
           stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
@@ -681,8 +696,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // A decode pass's MoE epilogue runs in the next layer's fused mixer
       // when the combine below joins it.
       moe_defer_ok_ = !prefill_phase && next_norm != nullptr &&
-                      il + 1 < end_layer &&
-                      FusedMixer(layers[il + 1].hc_attn, rows);
+                      vi + 1 < end_visit &&
+                      FusedMixer(next_layer->hc_attn, rows);
       const bool moe_ok =
           mixed_ok && Moe(l, s_.mixed, s_.block_out, rows, error_msg);
       moe_defer_ok_ = false;
@@ -690,13 +705,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         moe_vec_pending_ = false;
         return false;
       }
-      // The next layer's attention mixer follows the MoE epilogue.
-      if (il + 1 < end_layer)
-        Prefetch(rows, &layers[il + 1].hc_attn.down, kPrefetchMixerBytes);
-      // The next layer's mixer follows in this pass (without a PLE step:
-      // next_norm is null before a PLE layer).
+      // The next visit's attention mixer follows the MoE epilogue.
+      if (vi + 1 < end_visit)
+        Prefetch(rows, &next_layer->hc_attn.down, kPrefetchMixerBytes);
+      // The next visit's mixer follows in this pass (without a PLE step:
+      // next_norm is null before a PLE layer); the combine joins it only at
+      // a boundary the schedule fuses.
       Combine(s_.res, next_norm, rows, next_inject,
-              il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
+              fuse && vi + 1 < end_visit ? &next_layer->hc_attn : nullptr);
       return true;
     };
     if (skipped != 0) {
@@ -741,13 +757,13 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     normed = next_norm != nullptr;
     // A pass whose n-gram rows were not prefetched (a prompt's first) waits
     // for the table read at the PLE layer: yield right after it as well.
-    if (hook_ && prefill_phase && il + 1 < c.num_layers &&
-        (std::ranges::binary_search(hook_layers_, il) ||
+    if (hook_ && prefill_phase && !last_visit &&
+        (std::ranges::binary_search(hook_layers_, vi) ||
          (ple_cold_ && c.IsPleLayer(il))) &&
         !RunLayerHook(session, error_msg))
       return false;
   }
-  if (end_layer < c.num_layers) {
+  if (end_visit < schedule.size()) {
     return true;
   }
   for (auto* checkpoint : checkpoints) {
@@ -824,19 +840,13 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
                                 bool chain, hipStream_t stream) const {
   const Config& c = config();
   if (chain && (session.chain_rows_ != 0 || session.gdn_conv_pending_ != 0)) {
-    GdnChainLayers layers;
-    for (const auto& l : session.linear_) {
-      if (l.state == nullptr)
-        continue;
-      if (layers.count == GdnChainLayers::kMax) {
-        AssignError(error_msg, "too many recurrent layers to chain");
-        return false;
-      }
-      layers.state[layers.count] = l.state;
-      layers.ring[layers.count++] = l.ring;
-    }
-    ApplyGdnChains(layers, session.chain_start_, session.chain_rows_,
-                   c.ssm_num_k_heads, c.ssm_num_v_heads, stream);
+    std::vector<GdnChainEntry> layers;
+    layers.reserve(session.linear_.size());
+    for (const auto& l : session.linear_)
+      if (l.state != nullptr)
+        layers.push_back({l.state, l.ring});
+    ApplyGdnChainsChunked(layers, session.chain_start_, session.chain_rows_,
+                          c.ssm_num_k_heads, c.ssm_num_v_heads, stream);
     session.chain_start_ =
         (session.chain_start_ + session.chain_rows_) % kGdnChainSlots;
     session.chain_rows_ = 0;
@@ -861,24 +871,16 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
     return true;
   const std::size_t conv_elems =
       static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
-  GdnRestoreLayers batch;
-  bool fits = conv_elems <= UINT32_MAX;
-  for (const auto& l : session.linear_) {
-    if (l.state == nullptr)
-      continue;
-    if (batch.count == GdnRestoreLayers::kMax) {
-      fits = false;
-      break;
-    }
-    batch.state[batch.count] = l.state;
-    batch.rows[batch.count] = l.state_snapshots;
-    batch.conv[batch.count] = l.conv_state;
-    batch.conv_src[batch.count++] = l.conv_snapshots.rows[keep - 1];
-  }
+  std::vector<GdnRestoreEntry> batch;
+  batch.reserve(session.linear_.size());
+  for (const auto& l : session.linear_)
+    if (l.state != nullptr)
+      batch.push_back({l.state, l.state_snapshots, l.conv_state,
+                       l.conv_snapshots.rows[keep - 1]});
   const bool batched =
-      fits &&
-      RestoreGdnLayers(batch, keep, c.ssm_num_k_heads, c.ssm_num_v_heads,
-                       static_cast<std::uint32_t>(conv_elems), stream);
+      conv_elems <= UINT32_MAX &&
+      RestoreGdnLayersChunked(batch, keep, c.ssm_num_k_heads, c.ssm_num_v_heads,
+                              static_cast<std::uint32_t>(conv_elems), stream);
   for (std::size_t il = 0; il < session.linear_.size() && !batched; ++il) {
     const auto& l = session.linear_[il];
     if (l.state == nullptr)
@@ -972,28 +974,23 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
       session.gdn_pending_ = local;
       batched = true;
     }
-    // One launch restores every layer's state and history when it can.
+    // One launch per GdnRestoreLayers::kMax slots restores every slot's
+    // state and history when it can.
     if (start == nullptr && !batched) {
-      GdnRestoreLayers batch;
-      bool fits = true;
-      for (std::size_t il = 0; il < session.linear_.size() && fits; ++il) {
+      std::vector<GdnRestoreEntry> batch;
+      batch.reserve(session.linear_.size());
+      for (std::size_t il = 0; il < session.linear_.size(); ++il) {
         auto& l = session.linear_[il];
         if (l.state == nullptr)
           continue;
-        if (batch.count == GdnRestoreLayers::kMax) {
-          fits = false;
-          break;
-        }
         const auto& conv_rows = rows ? rows->conv[il] : l.conv_snapshots;
-        batch.state[batch.count] = l.state;
-        batch.rows[batch.count] = rows ? rows->state[il] : l.state_snapshots;
-        batch.conv[batch.count] = l.conv_state;
-        batch.conv_src[batch.count++] = conv_rows.rows[slot];
+        batch.push_back({l.state, rows ? rows->state[il] : l.state_snapshots,
+                         l.conv_state, conv_rows.rows[slot]});
       }
-      batched =
-          fits && conv_elems <= UINT32_MAX &&
-          RestoreGdnLayers(batch, local, c.ssm_num_k_heads, c.ssm_num_v_heads,
-                           static_cast<std::uint32_t>(conv_elems), stream_);
+      batched = conv_elems <= UINT32_MAX &&
+                RestoreGdnLayersChunked(
+                    batch, local, c.ssm_num_k_heads, c.ssm_num_v_heads,
+                    static_cast<std::uint32_t>(conv_elems), stream_);
       if (batched && !Check(hipGetLastError(), "state rollback", error_msg))
         return false;
     }
@@ -1147,7 +1144,8 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
 
 template<typename Visit>
 std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
-                                     const Session* session, Visit&& visit) {
+                                     const Session* session,
+                                     Visit&& visit) const {
   std::uint64_t offset = sizeof(SnapshotHeader);
   const auto region = [&](void* device, std::uint64_t bytes, const char* what,
                           std::uint64_t row_bytes = 0, bool draft = false,
@@ -1166,8 +1164,10 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
       [&](std::uint32_t il) -> const Session::AttentionState* {
     return session != nullptr ? &session->attention_[il] : nullptr;
   };
-  for (std::uint32_t il = 0; il < h.num_layers; ++il) {
-    if (((il + 1) % h.full_attention_interval) != 0) {
+  // The header's geometry matches this executor's (SameGeometry), whose
+  // schedule names the slots and their kinds.
+  for (std::uint32_t il = 0; il < schedule_.num_slots(); ++il) {
+    if (schedule_.SlotLinear(il)) {
       const auto* l = linear(il);
       if (!region(l != nullptr ? l->conv_state : nullptr,
                   std::uint64_t{h.conv_elems} * sizeof(float), "conv state") ||
@@ -1190,8 +1190,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
   const std::uint32_t index_rows = h.position - index_begin;
   const std::uint64_t block_bytes =
       std::uint64_t{h.blocks} * h.indexer_head_dim * sizeof(__half);
-  for (std::uint32_t il = 0; il < h.num_layers; ++il) {
-    if (((il + 1) % h.full_attention_interval) == 0) {
+  for (std::uint32_t il = 0; il < schedule_.num_slots(); ++il) {
+    if (!schedule_.SlotLinear(il)) {
       const auto* at = attention(il);
       if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes, "K cache",
                   std::uint64_t{h.kv_row} * sizeof(__half)) ||

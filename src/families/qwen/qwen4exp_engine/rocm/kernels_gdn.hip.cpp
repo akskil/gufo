@@ -1533,6 +1533,23 @@ void ApplyGdnChains(const GdnChainLayers& layers, std::uint32_t start,
                      stream, layers, start, rows, k_heads, v_heads);
 }
 
+void ApplyGdnChainsChunked(std::span<const GdnChainEntry> layers,
+                           std::uint32_t start, std::uint32_t rows,
+                           std::uint32_t k_heads, std::uint32_t v_heads,
+                           hipStream_t stream, int chunk) {
+  const auto step =
+      static_cast<std::size_t>(std::clamp(chunk, 1, GdnChainLayers::kMax));
+  for (std::size_t first = 0; first < layers.size(); first += step) {
+    GdnChainLayers batch;
+    for (std::size_t i = first; i < std::min(layers.size(), first + step);
+         ++i) {
+      batch.state[batch.count] = layers[i].state;
+      batch.ring[batch.count++] = layers[i].ring;
+    }
+    ApplyGdnChains(batch, start, rows, k_heads, v_heads, stream);
+  }
+}
+
 void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
                      hipStream_t stream) {
@@ -1562,6 +1579,39 @@ bool RestoreGdnLayers(const GdnRestoreLayers& layers, std::uint32_t keep,
   RestoreGdnLayersKernel<<<dim3((items + 255) / 256, layers.count), 256, 0,
                            stream>>>(layers, keep, k_heads, v_heads,
                                      conv_elems);
+  return true;
+}
+
+bool RestoreGdnLayersChunked(std::span<const GdnRestoreEntry> layers,
+                             std::uint32_t keep, std::uint32_t k_heads,
+                             std::uint32_t v_heads, std::uint32_t conv_elems,
+                             hipStream_t stream, int chunk) {
+  // RestoreGdnLayers' own checks, for every layer before the first launch.
+  if (conv_elems % 4 != 0)
+    return false;
+  for (const auto& l : layers) {
+    for (const void* p : {static_cast<const void*>(l.state),
+                          static_cast<const void*>(l.rows.rows[0]),
+                          static_cast<const void*>(l.conv),
+                          static_cast<const void*>(l.conv_src)}) {
+      if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0)
+        return false;
+    }
+  }
+  const auto step =
+      static_cast<std::size_t>(std::clamp(chunk, 1, GdnRestoreLayers::kMax));
+  for (std::size_t first = 0; first < layers.size(); first += step) {
+    GdnRestoreLayers batch;
+    for (std::size_t i = first; i < std::min(layers.size(), first + step);
+         ++i) {
+      batch.state[batch.count] = layers[i].state;
+      batch.rows[batch.count] = layers[i].rows;
+      batch.conv[batch.count] = layers[i].conv;
+      batch.conv_src[batch.count++] = layers[i].conv_src;
+    }
+    if (!RestoreGdnLayers(batch, keep, k_heads, v_heads, conv_elems, stream))
+      return false;  // unreachable after the checks above
+  }
   return true;
 }
 
