@@ -67,6 +67,34 @@ set_tests_properties(qwen4exp.prompt_lookup PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_prompt_lookup_test)
 
+# Looped-core adapter, Qwen3.8-Flash-Next side: loader on synthetic
+# checkpoints (also the manual `--real FILE` check) and the looped scalar
+# reference; the neutral parts are tested in tests/runtime/loop. Like the
+# oracle tests above, outside check-pr.
+add_executable(qwen4exp_loop_adapter_test loop_adapter_test.cpp)
+target_include_directories(qwen4exp_loop_adapter_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_loop_adapter_test PRIVATE gufo_qwen_qwen4exp_model)
+add_test(NAME qwen4exp.loop_adapter COMMAND qwen4exp_loop_adapter_test)
+set_tests_properties(qwen4exp.loop_adapter PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_loop_adapter_test)
+# The real Looped-Qwen4-35B-A3B checkpoint, when QWEN4_35B_A3B_LOOP_ADAPTER
+# names it (ckpt_best_alesha_v3.safetensors with its .json beside it).
+add_test(NAME qwen4exp.loop_adapter_qwen4_real
+  COMMAND qwen4exp_loop_adapter_test --real-env)
+set_tests_properties(qwen4exp.loop_adapter_qwen4_real PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu;external-model" SKIP_RETURN_CODE 77)
+
+add_executable(qwen4exp_loop_reference_test loop_reference_test.cpp)
+target_include_directories(qwen4exp_loop_reference_test PRIVATE ${PROJECT_SOURCE_DIR})
+# ReferenceModel::Attention reads qwen::vision::RopeLayout (MTP mRoPE).
+target_link_libraries(qwen4exp_loop_reference_test PRIVATE
+  gufo_qwen_qwen4exp_reference gufo_qwen_vision)
+add_test(NAME qwen4exp.loop_reference COMMAND qwen4exp_loop_reference_test)
+set_tests_properties(qwen4exp.loop_reference PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_loop_reference_test)
+
 # The F32 oracle alone, under each model's name (reference_probe).
 set_source_files_properties(reference_probe.cpp PROPERTIES COMPILE_OPTIONS "-O2")
 

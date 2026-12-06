@@ -1,8 +1,10 @@
 # Host model layer of the qwen4exp architecture, shared by Qwen3.8-Flash-Next
 # and Qwen4-35B-A3B: Config and kernel Geometry, RoPE scaling, GGUF weight
-# binding, the PLE n-gram table and ModelTraits. CPU only.
+# binding, the PLE n-gram table, ModelTraits and the looped-core adapter
+# loader. CPU only.
 add_library(gufo_qwen_qwen4exp_model STATIC
   config.cpp
+  loop_adapter.cpp
   model_traits.cpp
   ngram.cpp
   rope_scaling.cpp

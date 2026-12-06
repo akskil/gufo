@@ -8,6 +8,7 @@
       "src/runtime/diagnostics/",
       "src/runtime/hip/",
       "src/runtime/logging/",
+      "src/runtime/loop/",
       "src/runtime/lora/",
       "src/runtime/model/",
       "src/runtime/quant/",

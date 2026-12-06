@@ -13,15 +13,19 @@ using cpu::Sigmoid;
 using cpu::Silu;
 
 ReferenceModel::ReferenceModel(const ModelWeights& weights, NgramTable* ngram,
-                               std::uint32_t max_context, Storage storage)
+                               std::uint32_t max_context, Storage storage,
+                               const LoopAdapter* loop)
     : w_(weights),
       c_(weights.config),
       yarn_(MakeYarnRope(c_.rope_scaling, c_.rotary_dim, c_.rope_theta)),
       storage_(storage),
       ngram_(ngram),
-      max_context_(max_context) {
-  linear_.resize(c_.num_layers);
-  attention_.resize(c_.num_layers);
+      max_context_(max_context),
+      loop_(loop),
+      shape_(loop != nullptr ? loop->shape : loop::LoopShape{c_.num_layers}),
+      visits_(loop::LoopVisits(shape_)) {
+  linear_.resize(shape_.SlotCount());
+  attention_.resize(shape_.SlotCount());
   Reset();
 }
 
@@ -73,9 +77,9 @@ void ReferenceModel::Reset() {
   mtp_position_ = 0;
   mtp_attention_ = {};
   mtp_hidden_.clear();
-  for (std::uint32_t il = 0; il < c_.num_layers; ++il) {
-    if (c_.IsLinearLayer(il)) {
-      auto& s = linear_[il];
+  for (std::uint32_t slot = 0; slot < shape_.SlotCount(); ++slot) {
+    if (c_.IsLinearLayer(shape_.LayerOfSlot(slot))) {
+      auto& s = linear_[slot];
       s.conv.assign(static_cast<std::size_t>(c_.ssm_conv_kernel - 1) *
                         c_.SsmConvChannels(),
                     0.0F);
@@ -83,7 +87,7 @@ void ReferenceModel::Reset() {
                          c_.ssm_head_dim * c_.ssm_head_dim,
                      0.0F);
     } else {
-      auto& s = attention_[il];
+      auto& s = attention_[slot];
       s.k.clear();
       s.v.clear();
       s.index_k.clear();
@@ -229,9 +233,20 @@ bool ReferenceModel::Ple(const LayerWeights& l, std::int32_t token,
   return true;
 }
 
+namespace {
+// Adds the adapter delta of `target` when the visit carries one.
+void AddLora(const LoopLayerLoras* lora, LoopTarget target,
+             std::span<const float> x, std::span<float> y) {
+  if (lora != nullptr)
+    if (const loop::LowRankDelta* l = lora->Find(target))
+      loop::ApplyLowRankDelta(*l, x, y);
+}
+}  // namespace
+
 void ReferenceModel::LinearAttention(const LayerWeights& l, LinearState& s,
                                      std::span<const float> x,
-                                     std::span<float> out) {
+                                     std::span<float> out,
+                                     const LoopLayerLoras* lora) {
   const std::uint32_t channels = c_.SsmConvChannels();
   const std::uint32_t key_dim = c_.SsmKeyDim();
   const std::uint32_t value_dim = c_.SsmValueDim();
@@ -246,6 +261,10 @@ void ReferenceModel::LinearAttention(const LayerWeights& l, LinearState& s,
   MatVec(l.ssm_gate, 0, x, z);
   MatVec(l.ssm_alpha, 0, x, alpha);
   MatVec(l.ssm_beta, 0, x, beta);
+  AddLora(lora, LoopTarget::kGdnQkv, x, qkv);
+  AddLora(lora, LoopTarget::kGdnZ, x, z);
+  AddLora(lora, LoopTarget::kGdnA, x, alpha);
+  AddLora(lora, LoopTarget::kGdnB, x, beta);
 
   // Causal depthwise conv over the last `kern` projections, then SiLU.
   const auto* conv_w = static_cast<const float*>(l.ssm_conv1d.data);
@@ -317,12 +336,14 @@ void ReferenceModel::LinearAttention(const LayerWeights& l, LinearState& s,
     }
   }
   MatVec(l.ssm_out, 0, attn, out);
+  AddLora(lora, LoopTarget::kGdnOut, attn, out);
 }
 
 void ReferenceModel::Attention(const LayerWeights& l, AttentionState& s,
                                std::span<const float> x, std::uint32_t pos,
                                std::span<float> out,
-                               const qwen::vision::RopeLayout* layout) {
+                               const qwen::vision::RopeLayout* layout,
+                               const LoopLayerLoras* lora) {
   const std::uint32_t hd = c_.head_dim;
   const std::uint32_t nh = c_.num_heads;
   const std::uint32_t nkv = c_.num_kv_heads;
@@ -335,6 +356,10 @@ void ReferenceModel::Attention(const LayerWeights& l, AttentionState& s,
   MatVec(l.attn_q, 0, x, qg);
   MatVec(l.attn_k, 0, x, k);
   MatVec(l.attn_v, 0, x, v);
+  // q_proj rows are the same [q | gate] per head interleave as attn_q.
+  AddLora(lora, LoopTarget::kAttnQ, x, qg);
+  AddLora(lora, LoopTarget::kAttnK, x, k);
+  AddLora(lora, LoopTarget::kAttnV, x, v);
 
   // wq interleaves [q | gate] per head.
   std::vector<float> q(c_.AttentionQDim());
@@ -505,12 +530,14 @@ void ReferenceModel::Attention(const LayerWeights& l, AttentionState& s,
     }
   }
   MatVec(l.attn_out, 0, ctx, out);
+  AddLora(lora, LoopTarget::kAttnO, ctx, out);
 }
 
 void ReferenceModel::Moe(const LayerWeights& l, std::span<const float> x,
-                         std::span<float> out) {
+                         std::span<float> out, const LoopLayerLoras* lora) {
   std::vector<float> logits(c_.num_experts);
   MatVec(l.router, 0, x, logits, true);
+  AddLora(lora, LoopTarget::kRouter, x, logits);
   // Softmax over every expert, top-k of the probabilities, renormalized.
   const float max_logit = *std::max_element(logits.begin(), logits.end());
   double denom = 0.0;
@@ -555,10 +582,13 @@ void ReferenceModel::Moe(const LayerWeights& l, std::span<const float> x,
   std::vector<float> sup(c_.shared_expert_ff);
   MatVec(l.shexp_gate, 0, x, sgate);
   MatVec(l.shexp_up, 0, x, sup);
+  AddLora(lora, LoopTarget::kSharedGate, x, sgate);
+  AddLora(lora, LoopTarget::kSharedUp, x, sup);
   for (std::uint32_t j = 0; j < c_.shared_expert_ff; ++j) {
     sgate[j] = Silu(sgate[j]) * sup[j];
   }
   MatVec(l.shexp_down, 0, sgate, down);
+  AddLora(lora, LoopTarget::kSharedDown, sgate, down);
   std::array<float, 1> shared_gate{};
   MatVec(l.shexp_gate_inp, 0, x, shared_gate, true);
   const float sg = Sigmoid(shared_gate[0]);
@@ -594,35 +624,101 @@ bool ReferenceModel::Step(std::int32_t token, std::span<float> logits,
               res.begin() + static_cast<std::size_t>(s) * hidden);
   }
 
-  std::vector<float> mixed(hidden);
-  std::vector<float> inject(c_.hc_count);
-  std::vector<float> block_out(hidden);
-  for (std::uint32_t il = 0; il < c_.num_layers; ++il) {
-    const LayerWeights& l = w_.layers[il];
-    if (c_.IsPleLayer(il) && !Ple(l, token, res, error_msg)) {
-      return false;
+  if (loop_ == nullptr) {
+    for (const loop::LoopVisit& v : visits_)
+      if (!Layer(v.layer, v.slot, token, nullptr, res, error_msg))
+        return false;
+  } else {
+    // modeling_looped_qwen4_exp forward: anchor before the core, m_prev
+    // after every pass, entry and mixer on extra passes, LoopCD-Hidden on
+    // the last pass's m_prev, then the coda from m_prev.
+    const LoopAdapter& a = *loop_;
+    std::vector<float> anchor, m_prev, m_first, m_penult, x(hc_dim);
+    for (const loop::LoopVisit& v : visits_) {
+      const LoopLayerLoras* lora = a.Coda(v.layer);
+      if (v.pass == 0 && v.layer == a.shape.core_start)
+        anchor = res;
+      if (v.pass > 0) {
+        const auto step = static_cast<std::uint32_t>(v.core_step);
+        if (step == 0) {
+          m_penult = m_prev;
+          loop::ApplyWorkspaceEntry(a.entry, a.entry.passes[v.pass - 1],
+                                    c_.hc_count, a.eps, anchor, m_prev, x);
+          res = x;
+        }
+        // A core step without a mixer (stage_from_ckpt: no gamma) keeps
+        // its input; the reference's zero mixer is that identity.
+        if (const loop::CrossPassMixer* mixer = a.Mixer(step)) {
+          loop::ApplyCrossPassMixer(*mixer, mixer->passes[v.pass - 1],
+                                    c_.hc_count, a.eps, res, m_prev, x);
+          res = x;
+        }
+        lora = &a.Core(v.pass, step);
+      }
+      if (!Layer(v.layer, v.slot, token, lora, res, error_msg))
+        return false;
+      if (v.layer + 1 == a.shape.core_end) {
+        m_prev = res;
+        if (v.pass == 0)
+          m_first = res;
+        if (v.pass + 1 == a.shape.passes) {
+          // m0 for "first", m_penult for "prev" (they agree at T = 2).
+          loop::LoopCdHidden(a.cd, m_prev,
+                             loop::LoopCdReference(a.cd, m_first, m_penult),
+                             loop_thinking_, a.eps);
+          res = m_prev;
+        }
+      }
     }
-    HcMix(l.hc_attn, res, mixed, inject);
-    if (l.linear) {
-      LinearAttention(l, linear_[il], mixed, block_out);
-    } else {
-      Attention(l, attention_[il], mixed, position_, block_out);
-    }
-    HcCombine(res, block_out, inject);
-
-    HcMix(l.hc_ffn, res, mixed, inject);
-    Moe(l, mixed, block_out);
-    HcCombine(res, block_out, inject);
   }
   if (!hc_out.empty()) {
     std::copy(res.begin(), res.end(), hc_out.begin());
   }
   if (!logits.empty()) {
+    std::vector<float> mixed(hidden);
     HcMix(w_.hc_head, res, mixed, {});
     MatVec(w_.output, 0, mixed, logits);
   }
   ++position_;
   return true;
+}
+
+bool ReferenceModel::Layer(std::uint32_t il, std::uint32_t slot,
+                           std::int32_t token, const LoopLayerLoras* lora,
+                           std::span<float> res, std::string* error_msg) {
+  const LayerWeights& l = w_.layers[il];
+  std::vector<float> mixed(c_.hidden_size);
+  std::vector<float> inject(c_.hc_count);
+  std::vector<float> block_out(c_.hidden_size);
+  if (c_.IsPleLayer(il) && !Ple(l, token, res, error_msg)) {
+    return false;
+  }
+  HcMix(l.hc_attn, res, mixed, inject);
+  if (l.linear) {
+    LinearAttention(l, linear_[slot], mixed, block_out, lora);
+  } else {
+    Attention(l, attention_[slot], mixed, position_, block_out, nullptr, lora);
+  }
+  HcCombine(res, block_out, inject);
+
+  HcMix(l.hc_ffn, res, mixed, inject);
+  Moe(l, mixed, block_out, lora);
+  HcCombine(res, block_out, inject);
+  return true;
+}
+
+std::vector<float> ReferenceModel::SlotState(std::uint32_t slot) const {
+  std::vector<float> out;
+  if (c_.IsLinearLayer(shape_.LayerOfSlot(slot))) {
+    const LinearState& s = linear_[slot];
+    out = s.conv;
+    out.insert(out.end(), s.state.begin(), s.state.end());
+  } else {
+    const AttentionState& s = attention_[slot];
+    out = s.k;
+    out.insert(out.end(), s.v.begin(), s.v.end());
+  }
+  return out;
 }
 
 bool ReferenceModel::MtpStep(const MtpWeights& mtp, std::int32_t token,

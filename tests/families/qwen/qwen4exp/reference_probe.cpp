@@ -4,9 +4,14 @@
 //
 //   reference_probe --model FIRST_SHARD.gguf [--prompt TEXT | --tokens 1,2,3]
 //                   [--generate N] [--dump logits.bin] [--top 5]
+//                   [--loop-adapter ADAPTER.safetensors [--loop-passes 2|3]
+//                    [--loop-cd-omega F]]
 //
 // --dump writes float32 logits for every prompt position (and generated
 // position) back to back; the row width is the vocabulary size.
+// --loop-adapter runs the looped-core reference (the sibling .json must sit
+// beside the file); --loop-passes defaults to 2 and --loop-cd-omega to the
+// adapter's loop_config value.
 
 #include <algorithm>
 #include <chrono>
@@ -16,10 +21,12 @@
 #include <fstream>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_model/config.hpp"
+#include "src/families/qwen/qwen4exp_model/loop_adapter.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/reference.hpp"
@@ -83,12 +90,51 @@ int main(int argc, char** argv) {
   int generate = 0;
   std::uint32_t top = 5;
   bool tokenize_only = false;
+  std::string loop_path;
+  std::optional<std::uint32_t> loop_passes;
+  std::optional<float> loop_omega;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     auto next = [&]() -> std::string {
       return i + 1 < argc ? argv[++i] : std::string();
     };
-    if (arg == "--model") {
+    // A value that must be present and parse completely.
+    auto value = [&](const char* what) -> std::optional<std::string> {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        std::fprintf(stderr, "%s needs %s\n", arg.c_str(), what);
+        return std::nullopt;
+      }
+      return std::string(argv[++i]);
+    };
+    if (arg == "--loop-adapter") {
+      const auto v = value("a .safetensors file");
+      if (!v)
+        return 2;
+      loop_path = *v;
+    } else if (arg == "--loop-passes") {
+      const auto v = value("a pass count (2 or 3)");
+      if (!v)
+        return 2;
+      if (*v != "2" && *v != "3") {
+        std::fprintf(stderr, "--loop-passes must be 2 or 3, got '%s'\n",
+                     v->c_str());
+        return 2;
+      }
+      loop_passes = static_cast<std::uint32_t>(std::stoul(*v));
+    } else if (arg == "--loop-cd-omega") {
+      const auto v = value("a number");
+      if (!v)
+        return 2;
+      char* end = nullptr;
+      const float omega = std::strtof(v->c_str(), &end);
+      if (end == v->c_str() || *end != '\0' || !std::isfinite(omega)) {
+        std::fprintf(stderr,
+                     "--loop-cd-omega must be a finite number, got '%s'\n",
+                     v->c_str());
+        return 2;
+      }
+      loop_omega = omega;
+    } else if (arg == "--model") {
       model_path = next();
     } else if (arg == "--prompt") {
       prompt = next();
@@ -109,6 +155,11 @@ int main(int argc, char** argv) {
   }
   if (model_path.empty()) {
     std::fprintf(stderr, "--model is required\n");
+    return 2;
+  }
+  if (loop_path.empty() && (loop_passes || loop_omega)) {
+    std::fprintf(stderr,
+                 "--loop-passes and --loop-cd-omega need --loop-adapter\n");
     return 2;
   }
 
@@ -145,6 +196,19 @@ int main(int argc, char** argv) {
       "model: %u layers, hidden %u, vocab %u, experts %u/%u, ple layer %d\n",
       c.num_layers, c.hidden_size, c.vocab_size, c.num_experts_used,
       c.num_experts, c.ple_layer);
+  std::optional<q::LoopAdapter> loop;
+  if (!loop_path.empty()) {
+    q::LoopAdapterOptions options;
+    options.passes = loop_passes.value_or(2);
+    options.omega = loop_omega;
+    loop = q::LoadLoopAdapter(loop_path, c, options, &error);
+    if (!loop) {
+      std::fprintf(stderr, "loop adapter failed: %s\n", error.c_str());
+      return 1;
+    }
+    std::printf("%s\nloop adapter sha256 %s\n", loop->summary.c_str(),
+                loop->sha256.c_str());
+  }
 
   std::vector<std::int32_t> tokens;
   if (!tokens_arg.empty()) {
@@ -169,7 +233,9 @@ int main(int argc, char** argv) {
   }
 
   q::ReferenceModel model(*weights, ngram.get(),
-                          static_cast<std::uint32_t>(tokens.size()) + generate);
+                          static_cast<std::uint32_t>(tokens.size()) + generate,
+                          q::ReferenceModel::Storage::kFloat32,
+                          loop ? &*loop : nullptr);
   std::vector<float> logits(c.vocab_size);
   const std::size_t total = tokens.size() + static_cast<std::size_t>(generate);
   for (std::size_t i = 0; i < total; ++i) {

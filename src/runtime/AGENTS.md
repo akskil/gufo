@@ -10,6 +10,7 @@ diagnostics and logging.
 | `model/` | `ModelConfig`, session modes, reasoning and prompt-length types |
 | `sampling/`, `constraint/` | Token sampling (`sampling/logit_sampler/` crate for the numeric core); JSON constraints and schemas (`constraint/json_schema/` crate) |
 | `speculative/`, `lora/`, `quant/` | Draft verification, adapters, GGML quantization and GEMM |
+| `loop/` | Looped-trunk schedule (visits and state slots), low-rank deltas and the model-neutral looped-adapter operators |
 | `cache/` | Component cache (`gufo_cache`) and the `cache_manifest` crate |
 | `mem/` | Memory accounting and lending (`gufo_mem`) |
 | `sched/` | Scheduling policy and `cancellable_gate.hpp` |

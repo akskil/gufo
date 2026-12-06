@@ -31,6 +31,8 @@
      "check": "Speculative decoding: run the affected draft modes (`dflash2`, `mtp`, `dspark`); output matches the target alone and the acceptance rate does not drop."},
     {"paths": ["src/runtime/lora/**"],
      "check": "Adapters: per-request adapters on the affected models; the output without an adapter is unchanged."},
+    {"paths": ["src/runtime/loop/**"],
+     "check": "Looped trunks: `loop_ops` and `loop_schedule` tests pass; with passes = 1 the walk is the identity and every looped model's stock output is bit-identical (`qwen4exp.loop_reference`)."},
     {"paths": ["src/runtime/model/**"],
      "check": "Model configuration: load every affected model and check its reported limits."},
     {"paths": ["src/runtime/diagnostics/**"],

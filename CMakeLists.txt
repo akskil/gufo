@@ -421,6 +421,10 @@ add_library(gufo_core STATIC
   src/runtime/constraint/json_schema_lexeme.cpp
   src/runtime/constraint/json_schema_regex.cpp
   src/runtime/lora/adapter.cpp
+  src/runtime/loop/gated_workspace.cpp
+  src/runtime/loop/loop_hidden.cpp
+  src/runtime/loop/loop_schedule.cpp
+  src/runtime/loop/low_rank_delta.cpp
   src/runtime/sampling/sampling.cpp
   src/runtime/hip/hipblaslt_plan_database.cpp
   src/runtime/quant/ggml_dequant.cpp
@@ -735,6 +739,7 @@ if (BUILD_TESTING)
 
   add_subdirectory(tests/runtime/cache)
   add_subdirectory(tests/runtime/sched)
+  add_subdirectory(tests/runtime/loop)
   add_subdirectory(tests/runtime/mem)
   add_subdirectory(tests/extensions)
 

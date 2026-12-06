@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_model/loop_adapter.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
@@ -23,13 +24,18 @@ public:
   /// Float32 formulas versus an independent emulation of decode storage:
   /// Q8 activation blocks, F16 KV/pooled keys and F16 uploaded router weights.
   enum class Storage { kFloat32, kDecode };
+  /// `loop` (optional, must outlive the model) runs the looped core with its
+  /// own state per extra pass; nullptr is the stock graph. The adapter's
+  /// operators and LoRA deltas stay FP32 under Storage::kDecode.
   ReferenceModel(const ModelWeights& weights, NgramTable* ngram,
-                 std::uint32_t max_context,
-                 Storage storage = Storage::kFloat32);
+                 std::uint32_t max_context, Storage storage = Storage::kFloat32,
+                 const LoopAdapter* loop = nullptr);
 
   /// Runs one token at the next position; `logits` (vocab floats) receives
   /// the output distribution when non-empty. `hc_out` (hc_dim floats) receives
-  /// the final wide residual, the MTP block's hidden input.
+  /// the final wide residual, the MTP block's hidden input. With a loop
+  /// adapter the walk follows loop::LoopVisits(); `hc_out` is the coda's
+  /// output.
   [[nodiscard]] bool Step(std::int32_t token, std::span<float> logits,
                           std::span<float> hc_out = {},
                           std::string* error_msg = nullptr);
@@ -49,7 +55,17 @@ public:
                              const MtpTrace* stage_inputs = nullptr);
 
   [[nodiscard]] std::uint32_t Position() const noexcept { return position_; }
+  /// Clears every state slot (all passes) and the MTP state.
   void Reset();
+
+  /// Whether the following tokens lie inside a thinking span; LoopCD-Hidden
+  /// only changes those. Default true.
+  void SetLoopThinking(bool thinking) noexcept { loop_thinking_ = thinking; }
+  /// The walk's slot mapping (stock when no adapter is loaded).
+  [[nodiscard]] const loop::LoopShape& Shape() const noexcept { return shape_; }
+  /// A copy of state slot `slot`, for tests: conv history then recurrent
+  /// state of a linear-attention slot, keys then values of an attention slot.
+  [[nodiscard]] std::vector<float> SlotState(std::uint32_t slot) const;
 
 private:
   void MatVec(const TensorRef& weight, std::uint64_t expert,
@@ -73,14 +89,21 @@ private:
                  std::span<const float> inject);
   bool Ple(const LayerWeights& l, std::int32_t token, std::span<float> res,
            std::string* error_msg);
+  /// `lora` (nullable) adds an adapter visit's deltas to the projections.
   void LinearAttention(const LayerWeights& l, LinearState& s,
-                       std::span<const float> x, std::span<float> out);
+                       std::span<const float> x, std::span<float> out,
+                       const LoopLayerLoras* lora = nullptr);
   void Attention(const LayerWeights& l, AttentionState& s,
                  std::span<const float> x, std::uint32_t pos,
                  std::span<float> out,
-                 const qwen::vision::RopeLayout* rope = nullptr);
+                 const qwen::vision::RopeLayout* rope = nullptr,
+                 const LoopLayerLoras* lora = nullptr);
   void Moe(const LayerWeights& l, std::span<const float> x,
-           std::span<float> out);
+           std::span<float> out, const LoopLayerLoras* lora = nullptr);
+  /// One trunk layer on state slot `slot`; false when PLE fails.
+  bool Layer(std::uint32_t il, std::uint32_t slot, std::int32_t token,
+             const LoopLayerLoras* lora, std::span<float> res,
+             std::string* error_msg);
 
   const ModelWeights& w_;
   const Config& c_;
@@ -88,9 +111,13 @@ private:
   Storage storage_;
   NgramTable* ngram_;
   std::uint32_t max_context_;
+  const LoopAdapter* loop_;
+  loop::LoopShape shape_;
+  std::vector<loop::LoopVisit> visits_;
+  bool loop_thinking_{true};
   std::uint32_t position_{0};
-  std::vector<LinearState> linear_;
-  std::vector<AttentionState> attention_;
+  std::vector<LinearState> linear_;        ///< by slot
+  std::vector<AttentionState> attention_;  ///< by slot
   AttentionState mtp_attention_;
   std::vector<float> mtp_hidden_;
   std::uint32_t mtp_position_{0};
