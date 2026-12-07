@@ -30,6 +30,7 @@
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
+#include "src/families/qwen/qwen4exp_model/loop_adapter.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
@@ -354,9 +355,11 @@ public:
                 .batched_multi_token_decode = speculative_,
                 .batched_multi_token_decode_max_width =
                     speculative_ ? kMaxBatchWidth : 0u,
-                .prefix_reuse = true,
-                .in_pass_checkpoint = true,
-                .partial_prefill_retention = true,
+                // A looped executor keeps no snapshot or checkpoint: no
+                // prompt state outlives its request.
+                .prefix_reuse = model_->Loop() == nullptr,
+                .in_pass_checkpoint = model_->Loop() == nullptr,
+                .partial_prefill_retention = model_->Loop() == nullptr,
                 // Sparse prefill tiles group four queries from each pass
                 // start: one selection block (compress ratio).
                 .prefill_alignment =
@@ -905,6 +908,34 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           " MTP decoding requires --mtp-model or a GGUF with its MTP block";
     return nullptr;
   }
+  // The looped-core adapter (provider options --loop-adapter, --loop-passes):
+  // its executor runs no speculative pass and keeps no snapshot, so the
+  // server serves it without drafts and without a prompt cache.
+  const auto* loop_path =
+      ext::FindOption<std::string>(options.provider_options, "--loop-adapter");
+  const auto* loop_passes =
+      ext::FindOption<std::int64_t>(options.provider_options, "--loop-passes");
+  const auto refuse = [&](const std::string& message) {
+    if (error)
+      *error = name + " " + message;
+    return nullptr;
+  };
+  if (loop_passes != nullptr && loop_path == nullptr)
+    return refuse("--loop-passes requires --loop-adapter");
+  if (loop_path != nullptr) {
+    if (loop_path->empty())
+      return refuse("--loop-adapter needs a path");
+    if (loop_passes != nullptr && *loop_passes != 2 && *loop_passes != 3)
+      return refuse("--loop-passes must be 2 or 3");
+    if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled)
+      return refuse(
+          "--loop-adapter excludes speculative decoding (--speculative, "
+          "--mtp-model, --dflash-model)");
+    if (!options.disk_cache.directory.empty())
+      return refuse(
+          "--loop-adapter excludes the disk prompt cache (--cache-disk): its "
+          "entries hold stock state");
+  }
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -919,12 +950,28 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .rope_scaling = rope_scaling,
           .traits = &traits,
           .ops = &ops,
+          .loop_adapter_path =
+              loop_path != nullptr ? *loop_path : std::string{},
+          .loop_passes = loop_passes != nullptr
+                             ? static_cast<std::uint32_t>(*loop_passes)
+                             : 2U,
       },
       std::move(stages), std::move(weights), &load_error);
   if (!model) {
     if (error)
       *error = "Failed to load " + name + " model: " + load_error;
     return nullptr;
+  }
+  if (const LoopAdapter* loop = model->Loop()) {
+    server::Logger::Info(
+        "loop", "event=loop_adapter path=" + *loop_path +
+                    " sha256=" + loop->sha256 +
+                    " passes=" + std::to_string(loop->shape.passes) +
+                    " core=" + std::to_string(loop->shape.core_start) + ".." +
+                    std::to_string(loop->shape.core_end) +
+                    " lora_hooks=" + std::to_string(loop->lora_hooks) +
+                    " speculative=off prompt_cache=off max_pass_rows=" +
+                    std::to_string(rocm::Executor::kLoopMaxRows));
   }
   // The context and YaRN above were sized from native_context.
   if (native_context != 0 && model->config().context_length != native_context) {

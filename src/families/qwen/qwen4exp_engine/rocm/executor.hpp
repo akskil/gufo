@@ -365,8 +365,9 @@ public:
     /// stock walk). Every pass then takes VisitSchedule::Looped with the
     /// adapter's operators and LoRA deltas (executor_loop.cpp), eagerly:
     /// no decode graphs, speculative sessions, snapshots, checkpoints,
-    /// batched or wide passes, custom stages or DFlash2, and passes of at
-    /// most kLoopMaxRows rows. Uploaded once; must not change afterwards.
+    /// speculative or wide batched passes (plain decode batches of up to
+    /// eight rows run), custom stages or DFlash2, and passes of at most
+    /// kLoopMaxRows rows. Uploaded once; must not change afterwards.
     std::shared_ptr<const LoopAdapter> loop{};
   };
   /// Widest pass of a looped executor: the anchor and core-output rows it

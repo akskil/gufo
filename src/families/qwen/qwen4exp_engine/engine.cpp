@@ -20,6 +20,7 @@
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
+#include "src/families/qwen/qwen4exp_model/loop_adapter.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
@@ -153,6 +154,7 @@ std::shared_ptr<Model> Model::Load(
   m->source_ = weights ? std::move(weights)
                        : ext::qwen::qwen4exp::CreateGgufWeightSource(
                              std::string(options.traits->display_name()));
+  const bool custom_stages = stages != nullptr;
   m->stages_ = stages ? std::move(stages)
                       : std::make_unique<ext::qwen::qwen4exp::Stages>();
   m->prefill_chunk_ = m->source_->PreferredPrefillChunk();
@@ -270,6 +272,32 @@ std::shared_ptr<Model> Model::Load(
     if (!m->dflash_)
       return nullptr;
   }
+  std::shared_ptr<const LoopAdapter> loop;
+  if (!options.loop_adapter_path.empty()) {
+    if (custom_stages) {
+      AssignError(error_msg,
+                  "a looped-core adapter runs only with the GGUF stages");
+      return nullptr;
+    }
+    if (m->mtp_weights_ || m->dflash_) {
+      AssignError(error_msg,
+                  "a looped-core adapter excludes MTP and DFlash2 decoding");
+      return nullptr;
+    }
+    LoopAdapterOptions loop_options;
+    loop_options.passes = options.loop_passes;
+    std::string loop_error;
+    auto loaded = LoadLoopAdapter(options.loop_adapter_path, c, loop_options,
+                                  &loop_error);
+    if (!loaded) {
+      AssignError(error_msg, "loop adapter: " + loop_error);
+      return nullptr;
+    }
+    loop = std::make_shared<const LoopAdapter>(std::move(*loaded));
+    // Prompt passes, tail included, fit the looped executor's widest pass.
+    m->prefill_chunk_ = std::min(
+        m->prefill_chunk_, rocm::Executor::kLoopMaxRows - kPrefillTailTokens);
+  }
   rocm::Executor::Options exec;
   exec.max_batch = std::min(kWidePrefillChunkTokens + kPrefillTailTokens,
                             options.max_context);
@@ -281,10 +309,13 @@ std::shared_ptr<Model> Model::Load(
           : 1;
   exec.max_speculative = exec.max_logit_rows;
   exec.max_context = options.max_context;
-  exec.stages = m->stages_.get();
+  // The looped executor runs the GGUF stages itself: the default-only
+  // Stages object is not handed over.
+  exec.stages = loop ? nullptr : m->stages_.get();
   if (m->dflash_)
     exec.dflash2_layers = Dflash2::TargetLayers();
   exec.ops = options.ops;
+  exec.loop = std::move(loop);
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
   if (!m->executor_) {
@@ -346,6 +377,10 @@ std::int32_t Model::EosToken() const noexcept {
 
 bool Model::IsStopToken(std::int32_t token) const noexcept {
   return tokenizer_->IsStopToken(static_cast<tokenization::TokenId>(token));
+}
+
+const LoopAdapter* Model::Loop() const noexcept {
+  return executor_->loop();
 }
 
 std::uint32_t Model::VocabSize() const noexcept {

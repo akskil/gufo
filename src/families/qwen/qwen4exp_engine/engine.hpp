@@ -78,8 +78,16 @@ struct ModelOptions {
   /// The model's per-launch operator table (required; rocm/qwen4exp_ops.hpp
   /// in qwen4exp_kernels). Outlives the Model.
   const rocm::Qwen4expOps* ops = nullptr;
+  /// Optional looped-core adapter (.safetensors beside its .json,
+  /// loop_adapter.hpp): every pass walks the looped schedule with
+  /// `loop_passes` passes (rocm::Executor::Options::loop). It excludes MTP
+  /// and DFlash2 and caps prompt passes at rocm::Executor::kLoopMaxRows.
+  /// Empty: the stock walk.
+  std::string loop_adapter_path{};
+  std::uint32_t loop_passes{2};
 };
 
+struct LoopAdapter;
 class Session;
 class SessionSnapshot;
 
@@ -106,6 +114,9 @@ public:
   [[nodiscard]] const ModelTraits& traits() const noexcept {
     return *options_.traits;
   }
+  /// The loaded looped-core adapter (ModelOptions::loop_adapter_path), or
+  /// null for the stock walk.
+  [[nodiscard]] const LoopAdapter* Loop() const noexcept;
 
   [[nodiscard]] std::unique_ptr<Session> CreateSession(
       core::SessionMode mode, std::uint32_t max_context,

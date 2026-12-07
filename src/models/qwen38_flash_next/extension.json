@@ -119,6 +119,28 @@
         "flash-next-q4"
       ],
       "help": "DFlash2 draft model path for speculative decoding"
+    },
+    {
+      "name": "--loop-adapter",
+      "type": "path",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "flash-next-q4"
+      ],
+      "help": "Looped-core adapter (.safetensors with its .json): every pass runs the core layers --loop-passes times; no speculative decoding or prompt cache"
+    },
+    {
+      "name": "--loop-passes",
+      "type": "integer",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "flash-next-q4"
+      ],
+      "help": "Passes over the looped core with --loop-adapter: 2 (default) or 3"
     }
   ],
   "targets": {

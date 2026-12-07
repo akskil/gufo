@@ -979,9 +979,9 @@ bool Executor::ForwardWide(Session& session,
 bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
                                 std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
-  // The looped walk keeps per-pass rows (anchor, core output) for one
-  // session's pass at a time.
-  if (LoopRefuses(wide ? "wide verification" : "batched decoding", error))
+  // A looped walk batches plain decode steps only: each session's rows keep
+  // their own anchor and core-output rows in the loop scratch.
+  if (wide && LoopRefuses("wide verification", error))
     return false;
   selected_logits_ = nullptr;
   wide_rows_ = 0;
@@ -1028,6 +1028,8 @@ bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
     // One layer loop serves every chain: all must walk this schedule.
     if (item.session->schedule_ != &schedule)
       return Fail(error, "decode batch session has another visit schedule");
+    if (item.speculative && LoopRefuses("speculative decode batches", error))
+      return false;
     if (!EnsureKv(*item.session,
                   item.session->position_ +
                       static_cast<std::uint32_t>(item.tokens.size()),
@@ -1058,6 +1060,10 @@ bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
   if (rows > scratch_rows_) {
     return Fail(error, "decode batch exceeds executor capacity");
   }
+  // Up to eight rows every projection and the MoE take the single-pass
+  // routes, which carry the loop LoRAs.
+  if (options_.loop != nullptr && rows > kDecodeRows)
+    return Fail(error, "a looped decode batch takes at most 8 rows");
   if (!AnyActive(items))
     return true;
   for (const auto& item : items) {
@@ -1206,6 +1212,7 @@ bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
     ple_pending_ = true;
   }
 
+  visit_lora_ = nullptr;  // a failed pass may have left its visit's LoRAs
   const Scratch base = s_;
   // Every exit restores the ordinary single-session scratch view. Enqueued
   // work is drained before a caller can reuse its pinned staging buffers.
@@ -1260,6 +1267,14 @@ bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
       const std::uint32_t il = schedule[vi].layer;
       const std::uint32_t slot = schedule[vi].slot;
       const auto& l = layers[il];
+      // Loop operators on every row of the materialized residual (each
+      // session's rows hold its own anchor and core output), and the
+      // visit's LoRAs.
+      if (schedule.looped()) {
+        UseScratch(base);
+        if (!LoopBefore(vi, rows, error))
+          return false;
+      }
       if (c.IsPleLayer(il) && !WaitPle(error))
         return false;
       for (std::size_t i = 0; i < items.size(); ++i) {
@@ -1308,9 +1323,39 @@ bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
                         error)) {
           return false;
         }
+        if (LoraVisit()) {
+          const std::uint32_t h = c.hidden_size;
+          if (!l.ssm_in.empty()) {
+            AddLora(LoopTarget::kGdnQkv, base.mixed, h, base.qkvz,
+                    l.ssm_in.rows, rows);
+            AddLora(LoopTarget::kGdnZ, base.mixed, h,
+                    base.qkvz + c.SsmConvChannels(), l.ssm_in.rows, rows);
+          } else {
+            AddLora(LoopTarget::kGdnQkv, base.mixed, h, base.qkv,
+                    c.SsmConvChannels(), rows);
+            AddLora(LoopTarget::kGdnZ, base.mixed, h, base.z, c.SsmValueDim(),
+                    rows);
+          }
+          // [alpha | beta] rows of the stacked projection.
+          AddLora(LoopTarget::kGdnA, base.mixed, h, base.alpha_beta,
+                  l.ssm_alpha_beta.rows, rows);
+          AddLora(LoopTarget::kGdnB, base.mixed, h,
+                  base.alpha_beta + c.ssm_num_v_heads, l.ssm_alpha_beta.rows,
+                  rows);
+        }
       } else if (!l.attn_qkv.empty()) {
         if (!DenseBatch(l.attn_qkv, base.mixed, base.qg, rows, error)) {
           return false;
+        }
+        if (LoraVisit()) {
+          // [q | gate per head ; k ; v] rows of the stacked projection.
+          const std::uint32_t h = c.hidden_size;
+          const std::uint32_t qg = 2 * c.AttentionQDim();
+          const std::uint32_t ld = l.attn_qkv.rows;
+          AddLora(LoopTarget::kAttnQ, base.mixed, h, base.qg, ld, rows);
+          AddLora(LoopTarget::kAttnK, base.mixed, h, base.qg + qg, ld, rows);
+          AddLora(LoopTarget::kAttnV, base.mixed, h,
+                  base.qg + qg + c.AttentionKvDim(), ld, rows);
         }
       } else {
         // Separate Q/gate has a shorter row stride than the stacked buffer.
@@ -1319,6 +1364,14 @@ bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
             !DenseBatch(l.attn_k, base.mixed, base.k, rows, error) ||
             !DenseBatch(l.attn_v, base.mixed, base.v, rows, error)) {
           return false;
+        }
+        if (LoraVisit()) {
+          const std::uint32_t h = c.hidden_size;
+          const std::uint32_t kv = c.AttentionKvDim();
+          AddLora(LoopTarget::kAttnQ, base.mixed, h, base.qg,
+                  2 * c.AttentionQDim(), rows);
+          AddLora(LoopTarget::kAttnK, base.mixed, h, base.k, kv, rows);
+          AddLora(LoopTarget::kAttnV, base.mixed, h, base.v, kv, rows);
         }
       }
       std::uint32_t gdn_active = 0;
@@ -1445,6 +1498,14 @@ bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
                       error)) {
         return false;
       }
+      if (LoraVisit()) {
+        if (l.linear)
+          AddLora(LoopTarget::kGdnOut, base.gdn_out, c.SsmValueDim(),
+                  base.block_out, l.ssm_out.rows, rows);
+        else
+          AddLora(LoopTarget::kAttnO, base.ctx, c.AttentionQDim(),
+                  base.block_out, l.attn_out.rows, rows);
+      }
       // This immediate combine/mix pair has no intervening residual reader.
       // Reuse the scalar route's existing exact fused decode implementation;
       // wider rows and deferred/other-format states keep the batched path.
@@ -1475,6 +1536,8 @@ bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
       UseScratch(base);
       CombineBatch(base.res, next_norm, rows);
       normed = next_norm != nullptr;
+      if (schedule.looped() && !LoopAfter(vi, rows, error))
+        return false;
     }
     for (std::size_t i = 0; i < items.size(); ++i) {
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());

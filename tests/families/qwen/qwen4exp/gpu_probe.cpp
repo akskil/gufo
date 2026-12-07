@@ -209,10 +209,11 @@ int PrintLoopRefusals(q::rocm::Executor& executor,
       executor.RestoreSnapshot(*session, payload, nullptr, &error);
   show("snapshot-restore", !restored, error);
   error.clear();
-  const q::rocm::Executor::BatchItem item{
-      session.get(), std::span(tokens.data() + 4, 1), false};
-  const bool batched = executor.ForwardBatch(std::span(&item, 1), &error);
-  show("batched-decode", !batched, error);
+  const q::rocm::Executor::BatchItem spec_item{
+      session.get(), std::span(tokens.data() + 4, 1), true};
+  const bool spec_batched =
+      executor.ForwardBatch(std::span(&spec_item, 1), &error);
+  show("speculative-batch", !spec_batched, error);
   error.clear();
   const bool wide =
       executor.ForwardWide(*session, std::span(tokens.data() + 4, 1), &error);

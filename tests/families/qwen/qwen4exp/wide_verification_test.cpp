@@ -957,6 +957,102 @@ int LoopedChecks(const rocm::DeviceModel& model, qfn::NgramTable* ngram) {
               << ", argmax differs in " << argmax << " of 7 rows\n";
     failures += worst > 0.05F;
   }
+  // Batched decode: four sessions (prompts of different lengths) decode six
+  // fixed tokens together in one ForwardBatch per step, then each alone,
+  // once as a one-session ForwardBatch and once as the eager decode pass.
+  // Each session's logit rows, in step order, per route.
+  enum class Route { kTogether, kBatchOfOne, kDecode };
+  const auto decode_rows = [&](const Executor& exec, Route route) {
+    constexpr std::size_t kSessions = 4;
+    constexpr std::size_t kSteps = 6;
+    std::string error;
+    std::vector<std::unique_ptr<rocm::Session>> sessions;
+    std::vector<std::vector<float>> rows(kSessions);
+    std::vector<float> last(vocab);
+    for (std::size_t i = 0; i < kSessions; ++i) {
+      auto& session = sessions.emplace_back(exec.CreateSession(
+          gufo::core::SessionMode::kAutoregressive, 1024, &error));
+      if (!session)
+        Throw("batch session", error);
+      std::vector<std::int32_t> tokens(60 + 25 * i);
+      for (std::size_t t = 0; t < tokens.size(); ++t)
+        tokens[t] = prompt[(t + 31 * i) % prompt.size()];
+      if (!exec.Forward(*session, tokens, 1, last.data(),
+                        Executor::ForwardMode::kPrefill, &error))
+        Throw("batch prefill", error);
+    }
+    const auto token = [&](std::size_t i, std::size_t step) {
+      return static_cast<std::int32_t>((step * 7919 + i * 104729 + 5) %
+                                       (vocab - 2));
+    };
+    std::vector<float> logits(vocab);
+    for (std::size_t step = 0; step < kSteps; ++step) {
+      std::array<std::int32_t, kSessions> ids{};
+      std::vector<Executor::BatchItem> items;
+      for (std::size_t i = 0; i < kSessions; ++i) {
+        ids[i] = token(i, step);
+        items.push_back({sessions[i].get(), std::span(&ids[i], 1), false});
+      }
+      if (route == Route::kTogether && !exec.ForwardBatch(items, &error))
+        Throw("batched decode", error);
+      for (std::size_t i = 0; i < kSessions; ++i) {
+        bool ok = true;
+        if (route == Route::kTogether) {
+          ok = exec.SelectBatchLogits(static_cast<std::uint32_t>(i), 1,
+                                      logits.data(), &error);
+        } else if (route == Route::kBatchOfOne) {
+          ok = exec.ForwardBatch(std::span(&items[i], 1), &error) &&
+               exec.SelectBatchLogits(0, 1, logits.data(), &error);
+        } else {
+          ok = exec.Forward(*sessions[i], std::span(&ids[i], 1), 1,
+                            logits.data(), Executor::ForwardMode::kDecode,
+                            &error);
+        }
+        if (!ok)
+          Throw("decode step", error);
+        rows[i].insert(rows[i].end(), logits.begin(), logits.end());
+      }
+    }
+    return rows;
+  };
+  const auto batch_check = [&](const Executor& exec, const char* name) {
+    const auto together = decode_rows(exec, Route::kTogether);
+    const auto one = decode_rows(exec, Route::kBatchOfOne);
+    const auto alone = decode_rows(exec, Route::kDecode);
+    bool exact_one = true;
+    bool exact_alone = true;
+    float worst = 0.0F;
+    for (std::size_t i = 0; i < together.size(); ++i) {
+      exact_one &= exact(together[i], one[i]);
+      exact_alone &= exact(together[i], alone[i]);
+      worst = std::max(worst, compare(together[i], alone[i]).first);
+    }
+    std::cout << name << " 4 sessions decoding together vs each alone: "
+              << (exact_one ? "exact" : "DIFFERS")
+              << " against one-session batches, "
+              << (exact_alone ? "exact" : "max|d| " + std::to_string(worst))
+              << " against the eager decode pass\n";
+    return std::pair(exact_one, exact_alone);
+  };
+  const auto [stock_one, stock_alone] = batch_check(*stock, "stock");
+  auto batched = make(SyntheticLoopAdapter(c, 2, false));
+  std::string batch_error;
+  {
+    auto session = batched->CreateSession(
+        gufo::core::SessionMode::kAutoregressive, 256, &batch_error);
+    const std::int32_t id = 7;
+    const Executor::BatchItem wide{session.get(), std::span(&id, 1), true};
+    if (session == nullptr ||
+        batched->ForwardBatch(std::span(&wide, 1), &batch_error) ||
+        batch_error.find("looped-core adapter") == std::string::npos) {
+      std::cout << "T=2 speculative decode batch NOT refused\n";
+      ++failures;
+    }
+  }
+  const auto [loop_one, loop_alone] = batch_check(*batched, "T=2");
+  // As exact as the stock walk is: by construction the loop operators and
+  // LoRAs are row-independent.
+  failures += (stock_one && !loop_one) + (stock_alone && !loop_alone);
   return failures;
 }
 
