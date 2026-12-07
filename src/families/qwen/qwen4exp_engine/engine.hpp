@@ -117,6 +117,10 @@ public:
   /// The loaded looped-core adapter (ModelOptions::loop_adapter_path), or
   /// null for the stock walk.
   [[nodiscard]] const LoopAdapter* Loop() const noexcept;
+  /// Which MTP cost table prices drafts: "stock", or a looped table's tag.
+  [[nodiscard]] std::string_view MtpCostsVersion() const noexcept {
+    return mtp_costs_version_;
+  }
 
   [[nodiscard]] std::unique_ptr<Session> CreateSession(
       core::SessionMode mode, std::uint32_t max_context,
@@ -216,6 +220,7 @@ private:
   /// The model's MTP costs, or for a looped trunk LoopedMtpCosts of them;
   /// the controllers keep pointers to it.
   MtpCostTable mtp_costs_;
+  std::string_view mtp_costs_version_{"stock"};
   MtpBatchController batch_policy_;
   /// MTP drafts may use the small head (draft_vocab.hpp).
   bool draft_subset_{false};

@@ -294,14 +294,21 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     }
     loop = std::make_shared<const LoopAdapter>(std::move(*loaded));
-    // MTP draft lengths price the looped target (provisional table).
+    // MTP draft lengths price the looped target: the model's measured table
+    // for this loop shape, else one derived from its stock table.
     const auto& shape = loop->shape;
-    const float visits =
-        static_cast<float>(c.num_layers) +
-        static_cast<float>((shape.passes - 1) *
-                           (shape.core_end - shape.core_start));
-    m->mtp_costs_ = LoopedMtpCosts(m->mtp_costs_,
-                                   visits / static_cast<float>(c.num_layers));
+    const auto core = shape.core_end - shape.core_start;
+    const auto measured = options.traits->looped_mtp_costs(shape.passes, core);
+    if (measured.table != nullptr) {
+      m->mtp_costs_ = *measured.table;
+      m->mtp_costs_version_ = measured.version;
+    } else {
+      const float visits = static_cast<float>(c.num_layers) +
+                           static_cast<float>((shape.passes - 1) * core);
+      m->mtp_costs_ = LoopedMtpCosts(
+          m->mtp_costs_, visits / static_cast<float>(c.num_layers));
+      m->mtp_costs_version_ = kLoopedMtpCostsVersion;
+    }
     // Prompt passes, tail included, fit the looped executor's widest pass.
     m->prefill_chunk_ = std::min(
         m->prefill_chunk_, rocm::Executor::kLoopMaxRows - kPrefillTailTokens);

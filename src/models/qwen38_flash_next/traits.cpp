@@ -60,6 +60,52 @@ constexpr qwen4exp::MtpCostTable kMtpCosts{
         },
 };
 
+// With a looped-core adapter of 2 passes over a 16-layer core (the
+// published Flash-Next adapter, core 16..32), gfx1151, 2026-12-07: the stock
+// cycle above plus the looped target's extra cost, measured as target passes
+// only (qwen38_flash_next_gpu_probe --cost-audit 1,4,8 --verify-cost, stock
+// and --loop-adapter on the same build and prompts, depths 4096 and 32768,
+// two rounds, each (depth, concurrency) delta fitted by a line in width).
+// The draft block is not looped. Depth 0 uses the 4096 delta, C2 and C6
+// interpolate by concurrency, depth 32768 above C1 adds C times the C1
+// depth increase, and the sampled-prefix rows add the C1 delta. Generator:
+// gufo-loop-adapter scripts/bench/looped_cost_table.py.
+constexpr qwen4exp::MtpCostTable kLoopedT2MtpCosts{
+    .cycle =
+        {
+            {
+                // Context 0
+                {51.1F, 63.7F, 76.3F, 89.7F, 101.9F, 113.8F, 125.1F, 136.0F},  // C1
+                {63.0F, 84.1F, 106.2F, 130.3F, 156.5F, 176.3F, 198.7F, 216.2F},  // C2
+                {82.9F, 121.3F, 164.7F, 202.8F, 248.7F, 285.6F, 331.0F, 367.1F},  // C4
+                {101.7F, 159.8F, 217.1F, 274.2F, 332.1F, 396.5F, 457.8F, 511.8F},  // C6
+                {119.9F, 191.4F, 265.1F, 341.7F, 419.0F, 493.8F, 574.9F, 650.2F},  // C8
+            },
+            {
+                // Context 4096
+                {52.3F, 65.7F, 80.0F, 93.7F, 106.9F, 120.7F, 134.0F, 148.0F},  // C1
+                {66.0F, 88.8F, 112.7F, 136.9F, 164.1F, 186.0F, 208.1F, 227.6F},  // C2
+                {87.6F, 128.4F, 174.7F, 213.8F, 259.8F, 300.0F, 345.9F, 388.2F},  // C4
+                {108.4F, 170.5F, 233.4F, 291.8F, 354.0F, 421.2F, 484.2F, 544.1F},  // C6
+                {129.1F, 203.8F, 287.4F, 364.6F, 450.3F, 525.4F, 612.9F, 695.1F},  // C8
+            },
+            {
+                // Context 32768
+                {54.8F, 67.9F, 81.3F, 94.6F, 109.7F, 123.4F, 138.2F, 150.9F},  // C1
+                {71.2F, 92.7F, 114.4F, 138.3F, 166.7F, 188.9F, 212.5F, 232.3F},  // C2
+                {97.7F, 136.1F, 180.1F, 219.3F, 269.5F, 311.5F, 358.1F, 395.7F},  // C4
+                {123.5F, 181.4F, 241.1F, 301.6F, 366.1F, 436.2F, 498.3F, 551.2F},  // C6
+                {148.9F, 218.9F, 295.7F, 377.5F, 471.0F, 552.8F, 636.2F, 722.7F},  // C8
+            },
+        },
+    .sampled_subset =
+        {
+            {47.0F, 58.7F, 67.3F, 77.1F, 87.1F, 96.1F, 107.4F, 118.1F},
+            {47.7F, 59.3F, 68.9F, 78.8F, 88.6F, 98.1F, 109.7F, 120.7F},
+            {47.5F, 58.9F, 68.7F, 78.6F, 88.1F, 97.4F, 109.0F, 119.8F},
+        },
+};
+
 class FlashNextTraits final : public qwen4exp::ModelTraits {
 public:
   [[nodiscard]] const qwen4exp::Geometry& geometry() const noexcept override {
@@ -83,6 +129,12 @@ public:
   [[nodiscard]] const qwen4exp::MtpCostTable& mtp_costs()
       const noexcept override {
     return kMtpCosts;
+  }
+  [[nodiscard]] LoopedMtpCosts looped_mtp_costs(
+      std::uint32_t passes, std::uint32_t core_layers) const noexcept override {
+    if (passes == 2 && core_layers == 16)
+      return {&kLoopedT2MtpCosts, "looped-t2-measured-v1"};
+    return {};
   }
 };
 

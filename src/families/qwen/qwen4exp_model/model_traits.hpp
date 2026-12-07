@@ -59,6 +59,18 @@ public:
   /// This model's measured MTP cycle costs (mtp_policy.hpp prices drafts
   /// with them).
   [[nodiscard]] virtual const MtpCostTable& mtp_costs() const noexcept = 0;
+  /// Measured MTP cycle costs with a looped-core adapter of `passes` passes
+  /// over a core of `core_layers` layers, and the table's version tag. A
+  /// null table: none measured for that shape (the engine derives one from
+  /// mtp_costs()).
+  struct LoopedMtpCosts {
+    const MtpCostTable* table{nullptr};
+    std::string_view version;
+  };
+  [[nodiscard]] virtual LoopedMtpCosts looped_mtp_costs(
+      std::uint32_t /*passes*/, std::uint32_t /*core_layers*/) const noexcept {
+    return {};
+  }
 
   /// Accepts a validated trunk or draft Config. Default: its geometry is
   /// geometry(). Config::FromGguf admits every known geometry; this is

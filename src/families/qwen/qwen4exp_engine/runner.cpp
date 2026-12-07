@@ -970,8 +970,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                     std::to_string(loop->shape.core_end) +
                     " lora_hooks=" + std::to_string(loop->lora_hooks) +
                     " speculative=" +
-                    (use_mtp ? std::string("mtp mtp_costs=") +
-                                   kLoopedMtpCostsVersion
+                    (use_mtp ? "mtp mtp_costs=" +
+                                   std::string(model->MtpCostsVersion())
                              : std::string("off")) +
                     " prompt_cache=off max_pass_rows=" +
                     std::to_string(rocm::Executor::kLoopMaxRows));
