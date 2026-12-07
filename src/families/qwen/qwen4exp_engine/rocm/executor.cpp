@@ -1261,9 +1261,6 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   std::unique_ptr<Session> s(new Session());
   s->owner_ = this;
   s->mtp_enabled_ = mode == core::SessionMode::kSpeculative && has_mtp();
-  if (mode == core::SessionMode::kSpeculative &&
-      LoopRefuses("speculative sessions (MTP, DFlash2)", error_msg))
-    return nullptr;
   if (mode == core::SessionMode::kSpeculative && !speculative()) {
     AssignError(error_msg,
                 "speculative session requires a loaded MTP or DFlash2 drafter");

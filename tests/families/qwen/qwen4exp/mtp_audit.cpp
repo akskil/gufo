@@ -653,3 +653,126 @@ void AuditMtpCosts(q::rocm::Executor& exec,
     }
   }
 }
+
+// The target pass alone, width 1 to 8, with no snapshots: each session is
+// prefilled to the depth, then every repetition decodes (width 1) or
+// verifies `width` tokens and keeps one of them. The median of five timed
+// repetitions after one warm-up. A stock and a looped executor print
+// comparable rows, for the looped cost table.
+void AuditVerifyCosts(q::rocm::Executor& exec,
+                      const gufo::tokenization::QwenTokenizer& tokenizer,
+                      std::span<const std::uint32_t> depths,
+                      std::span<const std::uint32_t> concurrencies) {
+  using Clock = std::chrono::steady_clock;
+  const auto pattern = tokenizer.Encode(
+      "Virtual memory maps pages to storage. Red, green, blue. ");
+  std::string error;
+  const auto vocab = exec.config().vocab_size;
+  std::vector<float> logits(vocab);
+  std::printf("VERIFY_COST looped=%d\n", exec.loop() != nullptr);
+  for (const auto depth : depths) {
+    for (const unsigned concurrency : {1, 2, 4, 6, 8}) {
+      if (!concurrencies.empty() &&
+          std::ranges::find(concurrencies, concurrency) == concurrencies.end())
+        continue;
+      std::vector<std::unique_ptr<q::rocm::Session>> sessions;
+      std::vector<std::int32_t> anchors;
+      for (unsigned i = 0; i < concurrency; ++i) {
+        sessions.push_back(exec.CreateSession(
+            gufo::core::SessionMode::kSpeculative, depth + 256, &error));
+        Require(sessions.back() != nullptr, error);
+        const auto suffix = tokenizer.Encode(
+            std::string{"Request "} + std::to_string(i) + ": explain " +
+            std::array{"gravity", "a queue", "photosynthesis", "sorting",
+                       "the alphabet", "Paris", "astronomy", "a mutex"}[i]);
+        std::vector<std::int32_t> prompt(depth + 16);
+        for (std::size_t t = 0; t < depth; ++t)
+          prompt[t] = pattern[t % pattern.size()];
+        for (std::size_t t = 0; t < 16; ++t)
+          prompt[depth + t] = suffix[t % suffix.size()];
+        for (std::size_t offset = 0; offset < prompt.size();) {
+          const auto n =
+              std::min<std::size_t>(exec.pass_rows(), prompt.size() - offset);
+          const bool last = offset + n == prompt.size();
+          Require(exec.Forward(*sessions.back(),
+                               std::span(prompt).subspan(offset, n),
+                               last ? 1 : 0, last ? logits.data() : nullptr,
+                               q::rocm::Executor::ForwardMode::kPrefill,
+                               &error),
+                  error);
+          // The draft block consumes each chunk's frontier, as in serving.
+          if (!last) {
+            const auto next = prompt[offset + n];
+            Require(exec.MtpForward(
+                        *sessions.back(), std::span(&next, 1),
+                        std::min<std::size_t>(n, exec.max_speculative()) - 1,
+                        {.kv_only = true}, &error),
+                    error);
+          }
+          offset += n;
+        }
+        anchors.push_back(static_cast<std::int32_t>(
+            std::max_element(logits.begin(), logits.end()) - logits.begin()));
+        const auto rows = std::min<std::size_t>(
+            prompt.size() - (prompt.size() - 1) / exec.pass_rows() *
+                                exec.pass_rows(),
+            exec.max_speculative());
+        Require(exec.MtpForward(*sessions.back(), std::span(&anchors.back(), 1),
+                                static_cast<std::int32_t>(rows) - 1,
+                                {.kv_only = true}, &error),
+                error);
+      }
+      for (const unsigned width : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        std::array<double, 5> samples{};
+        for (unsigned repetition = 0; repetition < 6; ++repetition) {
+          std::vector<std::vector<std::int32_t>> chains(concurrency);
+          for (unsigned i = 0; i < concurrency; ++i) {
+            chains[i].push_back(anchors[i]);
+            for (unsigned k = 1; k < width; ++k)
+              chains[i].push_back(pattern[(k + i) % pattern.size()]);
+          }
+          const auto start = Clock::now();
+          if (concurrency == 1) {
+            Require(exec.Forward(*sessions[0], chains[0], width,
+                                 width == 1 ? logits.data() : nullptr,
+                                 width == 1
+                                     ? q::rocm::Executor::ForwardMode::kDecode
+                                     : q::rocm::Executor::ForwardMode::kVerify,
+                                 &error),
+                    error);
+          } else {
+            std::vector<q::rocm::Executor::BatchItem> items;
+            for (unsigned i = 0; i < concurrency; ++i)
+              items.push_back({sessions[i].get(), chains[i], width > 1});
+            Require(exec.ForwardBatch(items, &error), error);
+          }
+          for (unsigned i = 0; i < concurrency; ++i) {
+            if (concurrency > 1)
+              Require(exec.SelectBatchLogits(
+                          i * width, width,
+                          width == 1 ? logits.data() : nullptr, &error),
+                      error);
+            if (width > 1)
+              Require(exec.Rollback(*sessions[i], 1, &error, logits.data()),
+                      error);
+          }
+          const double ms =
+              std::chrono::duration<double, std::milli>(Clock::now() - start)
+                  .count();
+          // Untimed: the draft block consumes the kept frontier (one row),
+          // as serving does after every verification.
+          for (unsigned i = 0; i < concurrency; ++i)
+            Require(exec.MtpForward(*sessions[i], std::span(&anchors[i], 1),
+                                    0, {.kv_only = true}, &error),
+                    error);
+          if (repetition >= 1)
+            samples[repetition - 1] = ms;
+        }
+        std::sort(samples.begin(), samples.end());
+        std::printf("VERIFY_COST depth=%u C=%u width=%u target_ms=%.4f\n",
+                    depth, concurrency, width, samples[2]);
+        std::fflush(stdout);
+      }
+    }
+  }
+}

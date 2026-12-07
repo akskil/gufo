@@ -122,8 +122,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     prefetch_next_ = next;
   }
   const bool speculative = mode == ForwardMode::kVerify;
-  if ((speculative && LoopRefuses("verification passes", error_msg)) ||
-      (!checkpoints.empty() && LoopRefuses("prefill checkpoints", error_msg)))
+  if (!checkpoints.empty() && LoopRefuses("prefill checkpoints", error_msg))
     return false;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
@@ -2043,8 +2042,9 @@ bool Executor::MtpForward(Session& session,
                           std::int32_t hidden_row, MtpOutput output,
                           std::string* error_msg,
                           const float* hidden_source) const {
-  if (LoopRefuses("the MTP draft block", error_msg))
-    return false;
+  // The MTP block is not a trunk visit: a failed or cancelled looped pass
+  // may have left its visit's LoRAs, which the block's Moe would apply.
+  visit_lora_ = nullptr;
   DropReadyQ8();
   const auto n = static_cast<std::uint32_t>(tokens.size());
   if (session.owner_ != this ||

@@ -406,7 +406,7 @@ public:
   }
   /// Whether speculative sessions are possible (MTP or DFlash2).
   [[nodiscard]] bool speculative() const noexcept {
-    return options_.loop == nullptr && (has_mtp() || dflash2());
+    return has_mtp() || dflash2();
   }
   /// The last prompt pass's (`prompt`; empty after ClearDflashFeatures
   /// until one captures them) or other pass's features. Other passes replay

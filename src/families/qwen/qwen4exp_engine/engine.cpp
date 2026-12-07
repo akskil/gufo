@@ -111,7 +111,8 @@ void ConstrainDflash2Drafts(Dflash2::Request& rq,
 }  // namespace
 
 Model::Model(const ModelOptions& options)
-    : batch_policy_(options.traits->mtp_costs()),
+    : mtp_costs_(options.traits->mtp_costs()),
+      batch_policy_(mtp_costs_),
       draft_prefix_(options.traits->DraftVocabPrefix()) {}
 
 Model::~Model() = default;
@@ -279,9 +280,8 @@ std::shared_ptr<Model> Model::Load(
                   "a looped-core adapter runs only with the GGUF stages");
       return nullptr;
     }
-    if (m->mtp_weights_ || m->dflash_) {
-      AssignError(error_msg,
-                  "a looped-core adapter excludes MTP and DFlash2 decoding");
+    if (m->dflash_) {
+      AssignError(error_msg, "a looped-core adapter excludes DFlash2 decoding");
       return nullptr;
     }
     LoopAdapterOptions loop_options;
@@ -294,6 +294,14 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     }
     loop = std::make_shared<const LoopAdapter>(std::move(*loaded));
+    // MTP draft lengths price the looped target (provisional table).
+    const auto& shape = loop->shape;
+    const float visits =
+        static_cast<float>(c.num_layers) +
+        static_cast<float>((shape.passes - 1) *
+                           (shape.core_end - shape.core_start));
+    m->mtp_costs_ = LoopedMtpCosts(m->mtp_costs_,
+                                   visits / static_cast<float>(c.num_layers));
     // Prompt passes, tail included, fit the looped executor's widest pass.
     m->prefill_chunk_ = std::min(
         m->prefill_chunk_, rocm::Executor::kLoopMaxRows - kPrefillTailTokens);
@@ -534,7 +542,7 @@ Session::Session(std::shared_ptr<Model> model,
                  std::unique_ptr<rocm::Session> session)
     : model_(std::move(model)),
       session_(std::move(session)),
-      draft_length_(model_->traits().mtp_costs(),
+      draft_length_(model_->mtp_costs_,
                     model_->options_.max_draft_tokens,
                     model_->DecodeConcurrency()),
       draft_vocab_(speculative::kDraftVocabExtraRows -

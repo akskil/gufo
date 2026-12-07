@@ -909,8 +909,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     return nullptr;
   }
   // The looped-core adapter (provider options --loop-adapter, --loop-passes):
-  // its executor runs no speculative pass and keeps no snapshot, so the
-  // server serves it without drafts and without a prompt cache.
+  // its executor keeps no snapshot, so the server serves it without a prompt
+  // cache; MTP drafting is allowed, DFlash2 is not yet.
   const auto* loop_path =
       ext::FindOption<std::string>(options.provider_options, "--loop-adapter");
   const auto* loop_passes =
@@ -927,10 +927,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       return refuse("--loop-adapter needs a path");
     if (loop_passes != nullptr && *loop_passes != 2 && *loop_passes != 3)
       return refuse("--loop-passes must be 2 or 3");
-    if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled)
-      return refuse(
-          "--loop-adapter excludes speculative decoding (--speculative, "
-          "--mtp-model, --dflash-model)");
+    // MTP drafts for the looped trunk; DFlash2's core taps are not wired yet.
+    if (use_dflash)
+      return refuse("--loop-adapter excludes DFlash2 (--dflash-model)");
     if (!options.disk_cache.directory.empty())
       return refuse(
           "--loop-adapter excludes the disk prompt cache (--cache-disk): its "
@@ -970,7 +969,11 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                     " core=" + std::to_string(loop->shape.core_start) + ".." +
                     std::to_string(loop->shape.core_end) +
                     " lora_hooks=" + std::to_string(loop->lora_hooks) +
-                    " speculative=off prompt_cache=off max_pass_rows=" +
+                    " speculative=" +
+                    (use_mtp ? std::string("mtp mtp_costs=") +
+                                   kLoopedMtpCostsVersion
+                             : std::string("off")) +
+                    " prompt_cache=off max_pass_rows=" +
                     std::to_string(rocm::Executor::kLoopMaxRows));
   }
   // The context and YaRN above were sized from native_context.

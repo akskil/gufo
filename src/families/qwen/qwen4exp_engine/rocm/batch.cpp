@@ -256,8 +256,8 @@ void Executor::CombineBatch(float* res, const float* gamma,
 
 bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                                std::string* error) const {
-  if (LoopRefuses("the MTP draft block", error))
-    return false;
+  // Not a trunk visit: drop any LoRAs a failed looped pass left behind.
+  visit_lora_ = nullptr;
   const Config& c = config();
   DropReadyQ8();
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions) {
@@ -547,8 +547,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
 
 bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                         std::string* error) const {
-  if (LoopRefuses("the MTP draft heads", error))
-    return false;
+  visit_lora_ = nullptr;  // not a trunk visit (see MtpForwardBatch)
   selected_logits_ = nullptr;
   if (!has_mtp() || items.empty() || items.size() > kBatchSessions ||
       items.size() > options_.max_batch) {
@@ -918,12 +917,40 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   const Scratch base = s_;
   if (!DenseBatch(l.router, x, base.router, rows, error))
     return false;
+  // A loop visit patches the expert logits (not the shared-expert gate row)
+  // as Moe does, before the selection.
+  AddLora(LoopTarget::kRouter, x, c.hidden_size, base.router,
+          c.num_experts + 1, rows);
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, stream_);
-  if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
-                       error) ||
-      !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
+  if (LoraVisit()) {
+    // The unfused shared expert of LoopSharedExpertRows over every row:
+    // gate -> shexp_up, up -> shexp_gate, Swiglu, down, each with its
+    // visit's LoRA added.
+    const std::uint32_t ff = l.shexp_gate.rows;
+    if (!DenseBatch(l.shexp_gate, x, base.shexp_up, rows, error))
+      return false;
+    AddLora(LoopTarget::kSharedGate, x, c.hidden_size, base.shexp_up, ff,
+            rows);
+    if (!DenseBatch(l.shexp_up, x, base.shexp_gate, rows, error))
+      return false;
+    AddLora(LoopTarget::kSharedUp, x, c.hidden_size, base.shexp_gate, ff,
+            rows);
+    Swiglu(base.shexp_up, base.shexp_gate, std::size_t{rows} * ff, stream_);
+    if (q8t_src_ == base.shexp_up)
+      q8t_src_ = nullptr;
+    if (half_src_ == base.shexp_up)
+      half_src_ = nullptr;
+    if (!DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
+      return false;
+    AddLora(LoopTarget::kSharedDown, base.shexp_up, ff, base.shexp_out,
+            l.shexp_down.rows, rows);
+  } else if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up,
+                              rows, error) ||
+             !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows,
+                         error)) {
     return false;
+  }
   if (l.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
       l.ffn_up_exps.type == core::GgmlType::kQ4_K) {
     const bool reuse_q8 =
@@ -979,10 +1006,9 @@ bool Executor::ForwardWide(Session& session,
 bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
                                 std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
-  // A looped walk batches plain decode steps only: each session's rows keep
-  // their own anchor and core-output rows in the loop scratch.
-  if (wide && LoopRefuses("wide verification", error))
-    return false;
+  // A looped walk keeps each row's anchor and core-output row in the loop
+  // scratch for the length of one pass, so verification rows need no
+  // rollback there; the per-pass GDN slots roll back with the others.
   selected_logits_ = nullptr;
   wide_rows_ = 0;
   DropReadyQ8();
@@ -1028,8 +1054,6 @@ bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
     // One layer loop serves every chain: all must walk this schedule.
     if (item.session->schedule_ != &schedule)
       return Fail(error, "decode batch session has another visit schedule");
-    if (item.speculative && LoopRefuses("speculative decode batches", error))
-      return false;
     if (!EnsureKv(*item.session,
                   item.session->position_ +
                       static_cast<std::uint32_t>(item.tokens.size()),
@@ -1061,9 +1085,8 @@ bool Executor::ForwardBatchImpl(const VisitSchedule& schedule,
     return Fail(error, "decode batch exceeds executor capacity");
   }
   // Up to eight rows every projection and the MoE take the single-pass
-  // routes, which carry the loop LoRAs.
-  if (options_.loop != nullptr && rows > kDecodeRows)
-    return Fail(error, "a looped decode batch takes at most 8 rows");
+  // routes, which carry the loop LoRAs; above eight, MoeBatch adds them on
+  // its unfused route.
   if (!AnyActive(items))
     return true;
   for (const auto& item : items) {

@@ -213,6 +213,9 @@ private:
   std::unique_ptr<rocm::DeviceModel> device_;
   std::unique_ptr<rocm::Executor> executor_;
   std::shared_ptr<qwen::vision::Encoder> vision_;
+  /// The model's MTP costs, or for a looped trunk LoopedMtpCosts of them;
+  /// the controllers keep pointers to it.
+  MtpCostTable mtp_costs_;
   MtpBatchController batch_policy_;
   /// MTP drafts may use the small head (draft_vocab.hpp).
   bool draft_subset_{false};

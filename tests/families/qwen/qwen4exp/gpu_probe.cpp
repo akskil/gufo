@@ -11,6 +11,9 @@
 // Independent predictor oracle: --mtp-model MTP.gguf --mtp-audit
 // MTP cost calibration: --mtp-model MTP.gguf --cost-audit C (0 = all)
 //                      [--depth N] (default: 0, 4096, 32768)
+//   --verify-cost: time only the target pass of each width (decode at 1,
+//   verification and rollback above) with no snapshots, so a looped executor
+//   can be measured beside a stock one.
 // Matched-token decode: --prompt-file P --decode-file C --dump rows.bin
 //                       [--decode-ids ids.bin] (prefill P, then feed C's
 //                       tokens one at a time; row i predicts the token
@@ -62,6 +65,10 @@ void AuditMtpCosts(q::rocm::Executor& executor,
                    std::span<const std::uint32_t> depths,
                    std::span<const std::uint32_t> concurrencies,
                    bool sampled_head);
+void AuditVerifyCosts(q::rocm::Executor& executor,
+                      const gufo::tokenization::QwenTokenizer& tokenizer,
+                      std::span<const std::uint32_t> depths,
+                      std::span<const std::uint32_t> concurrencies);
 
 namespace {
 
@@ -245,6 +252,7 @@ int main(int argc, char** argv) {
   bool mtp_audit = false;
   bool reference = false;
   bool cost_audit = false;
+  bool verify_cost = false;
   bool sampled_head = false;
   std::vector<std::uint32_t> cost_concurrencies;
   std::optional<std::uint32_t> cost_depth;
@@ -270,6 +278,8 @@ int main(int argc, char** argv) {
       mtp_audit = true;
     } else if (arg == "--sampled-head") {
       sampled_head = true;
+    } else if (arg == "--verify-cost") {
+      verify_cost = true;
     } else if (arg == "--cost-audit") {
       cost_audit = true;
       const auto value = next();
@@ -416,8 +426,10 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "--cost-audit cannot be combined with other probes\n");
     return 2;
   }
-  if ((cost_depth || sampled_head) && !cost_audit) {
-    std::fprintf(stderr, "--depth and --sampled-head require --cost-audit\n");
+  if ((cost_depth || sampled_head || verify_cost) && !cost_audit) {
+    std::fprintf(stderr,
+                 "--depth, --sampled-head and --verify-cost require "
+                 "--cost-audit\n");
     return 2;
   }
   std::string error;
@@ -592,8 +604,12 @@ int main(int argc, char** argv) {
       std::span<const std::uint32_t> selected_depths = depths;
       if (cost_depth)
         selected_depths = std::span(&*cost_depth, 1);
-      AuditMtpCosts(*executor, *tokenizer, selected_depths, cost_concurrencies,
-                    sampled_head);
+      if (verify_cost)
+        AuditVerifyCosts(*executor, *tokenizer, selected_depths,
+                         cost_concurrencies);
+      else
+        AuditMtpCosts(*executor, *tokenizer, selected_depths,
+                      cost_concurrencies, sampled_head);
       return 0;
     } catch (const std::exception& e) {
       std::fprintf(stderr, "cost audit failed: %s\n", e.what());

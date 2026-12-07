@@ -8,8 +8,10 @@
 // --looped runs the looped-core adapter checks on an eight-layer variant
 // with a random adapter (core [2, 6), coda [6, 8)): one-pass against chunked
 // prefill, run-to-run determinism of prefill and eager decode, an adapter
-// whose gates and LoRAs are all zero against the stock walk, and the
-// refusal of speculative sessions.
+// whose gates and LoRAs are all zero against the stock walk, and speculative
+// decoding through every pass (LoopedSpeculationChecks): verification
+// against one-row decodes, rollback at every keep point, the wide copy
+// verification, batched verification above eight rows, and the draft block.
 
 #include <hip/hip_runtime.h>
 
@@ -26,10 +28,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
+#include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/loop_adapter.hpp"
@@ -910,9 +914,9 @@ int LoopedChecks(const rocm::DeviceModel& model, qfn::NgramTable* ngram) {
     auto looped = make(SyntheticLoopAdapter(c, passes, false));
     std::string error;
     if (looped->CreateSession(gufo::core::SessionMode::kSpeculative, 256,
-                              &error) != nullptr ||
-        error.find("looped-core adapter") == std::string::npos) {
-      std::cout << "T=" << passes << " speculative session NOT refused\n";
+                              &error) == nullptr) {
+      std::cout << "T=" << passes << " speculative session refused: " << error
+                << '\n';
       ++failures;
     }
     const auto one = run(*looped, 300);
@@ -1039,13 +1043,13 @@ int LoopedChecks(const rocm::DeviceModel& model, qfn::NgramTable* ngram) {
   std::string batch_error;
   {
     auto session = batched->CreateSession(
-        gufo::core::SessionMode::kAutoregressive, 256, &batch_error);
+        gufo::core::SessionMode::kSpeculative, 256, &batch_error);
     const std::int32_t id = 7;
     const Executor::BatchItem wide{session.get(), std::span(&id, 1), true};
     if (session == nullptr ||
-        batched->ForwardBatch(std::span(&wide, 1), &batch_error) ||
-        batch_error.find("looped-core adapter") == std::string::npos) {
-      std::cout << "T=2 speculative decode batch NOT refused\n";
+        !batched->ForwardBatch(std::span(&wide, 1), &batch_error)) {
+      std::cout << "T=2 speculative decode batch refused: " << batch_error
+                << '\n';
       ++failures;
     }
   }
@@ -1053,6 +1057,380 @@ int LoopedChecks(const rocm::DeviceModel& model, qfn::NgramTable* ngram) {
   // As exact as the stock walk is: by construction the loop operators and
   // LoRAs are row-independent.
   failures += (stock_one && !loop_one) + (stock_alone && !loop_alone);
+  return failures;
+}
+
+bool SameBits(const std::vector<float>& a, const std::vector<float>& b) {
+  return a.size() == b.size() &&
+         std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+/// Rows of `vocab` logits whose argmax differs (-1 for different sizes).
+int ArgmaxDiffs(const std::vector<float>& a, const std::vector<float>& b,
+                std::uint32_t vocab) {
+  if (a.size() != b.size())
+    return -1;
+  int rows = 0;
+  for (std::size_t r = 0; r * vocab < a.size(); ++r)
+    rows += Argmax(std::span<const float>(a).subspan(r * vocab, vocab)) !=
+            Argmax(std::span<const float>(b).subspan(r * vocab, vocab));
+  return rows;
+}
+
+float MaxDiff(const std::vector<float>& a, const std::vector<float>& b) {
+  float worst = a.size() == b.size() ? 0.0F
+                                     : std::numeric_limits<float>::infinity();
+  for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i)
+    worst = std::max(worst, std::fabs(a[i] - b[i]));
+  return worst;
+}
+
+/// Speculative decoding on a looped executor (T=2): MTP drafts verified
+/// through every pass. Each comparison holds the looped walk to what the
+/// stock walk on the same model gives: exact where the stock walk is exact,
+/// the same argmax in every row where it is not. Returns the failure count.
+int LoopedSpeculationChecks(const rocm::DeviceModel& model,
+                            qfn::NgramTable* ngram) {
+  const auto& c = model.config();
+  const auto vocab = c.vocab_size;
+  const auto make = [&](std::shared_ptr<const qfn::LoopAdapter> loop) {
+    std::string error;
+    auto exec = Executor::Create(
+        model, ngram,
+        {.ops = &gufo::models::qwen4exp::rocm::testing::OpsForHidden(
+             c.hidden_size),
+         .max_batch = 2048,
+         .max_logit_rows = 64,
+         .max_speculative = 8,
+         .loop = std::move(loop)},
+        &error);
+    if (!exec)
+      Throw("speculative executor", error);
+    return exec;
+  };
+  auto stock = make(nullptr);
+  auto looped = make(SyntheticLoopAdapter(c, 2, false));
+  if (!looped->has_mtp() || looped->max_copy_rows() == 0) {
+    std::cout << "looped executor has no speculative route (mtp="
+              << looped->has_mtp() << ", copy rows "
+              << looped->max_copy_rows() << ")\n";
+    return 1;
+  }
+  int failures = 0;
+  // Failure unless the looped pair is as close as the stock pair.
+  const auto judge = [&](const std::string& what,
+                         const std::vector<float>& stock_a,
+                         const std::vector<float>& stock_b,
+                         const std::vector<float>& loop_a,
+                         const std::vector<float>& loop_b) {
+    const bool stock_exact = SameBits(stock_a, stock_b);
+    const bool loop_exact = SameBits(loop_a, loop_b);
+    const int argmax = ArgmaxDiffs(loop_a, loop_b, vocab);
+    const bool ok = stock_exact ? loop_exact : argmax == 0;
+    std::cout << what << ": stock "
+              << (stock_exact ? "exact"
+                              : "max|d| " + std::to_string(MaxDiff(stock_a,
+                                                                   stock_b)))
+              << ", looped "
+              << (loop_exact ? "exact"
+                             : "max|d| " +
+                                   std::to_string(MaxDiff(loop_a, loop_b)) +
+                                   " argmax rows " + std::to_string(argmax))
+              << (ok ? "" : "  FAIL") << '\n';
+    failures += !ok;
+  };
+
+  std::vector<std::int32_t> prompt(300);
+  for (std::uint32_t t = 0; t < prompt.size(); ++t)
+    prompt[t] =
+        static_cast<std::int32_t>((t * 2654435761U + 11U) % (vocab - 2));
+  std::vector<std::int32_t> chain(8);
+  for (std::uint32_t t = 0; t < chain.size(); ++t)
+    chain[t] = static_cast<std::int32_t>((t * 40503U + 977U) % (vocab - 2));
+  const auto session = [&](const Executor& exec,
+                           std::span<const std::int32_t> tokens) {
+    std::string error;
+    auto s = exec.CreateSession(gufo::core::SessionMode::kSpeculative, 1024,
+                                &error);
+    if (!s)
+      Throw("speculative session", error);
+    std::vector<float> logits(vocab);
+    if (!exec.Forward(*s, tokens, 1, logits.data(),
+                      Executor::ForwardMode::kPrefill, &error))
+      Throw("speculative prefill", error);
+    return s;
+  };
+  // `steps` greedy one-row decodes from `token`; every logit row.
+  const auto decode = [&](const Executor& exec, Session& s,
+                          std::int32_t token, int steps) {
+    std::string error;
+    std::vector<float> rows;
+    std::vector<float> logits(vocab);
+    for (int step = 0; step < steps; ++step) {
+      if (!exec.Forward(s, std::span<const std::int32_t>(&token, 1), 1,
+                        logits.data(), Executor::ForwardMode::kDecode, &error))
+        Throw("speculative decode", error);
+      rows.insert(rows.end(), logits.begin(), logits.end());
+      token = Argmax(logits);
+    }
+    return rows;
+  };
+  // Decodes `tokens` one row at a time; every logit row.
+  const auto decode_tokens = [&](const Executor& exec, Session& s,
+                                 std::span<const std::int32_t> tokens) {
+    std::string error;
+    std::vector<float> rows;
+    std::vector<float> logits(vocab);
+    for (const std::int32_t token : tokens) {
+      if (!exec.Forward(s, std::span<const std::int32_t>(&token, 1), 1,
+                        logits.data(), Executor::ForwardMode::kDecode, &error))
+        Throw("token decode", error);
+      rows.insert(rows.end(), logits.begin(), logits.end());
+    }
+    return rows;
+  };
+  const auto verify = [&](const Executor& exec, Session& s,
+                          std::span<const std::int32_t> tokens) {
+    std::string error;
+    std::vector<float> rows(tokens.size() * vocab);
+    if (!exec.Forward(s, tokens, static_cast<std::uint32_t>(tokens.size()),
+                      rows.data(), Executor::ForwardMode::kVerify, &error))
+      Throw("verification", error);
+    return rows;
+  };
+
+  // 1. A k-row verification against k one-row decodes of the same tokens.
+  for (const std::uint32_t k : {2U, 5U, 8U}) {
+    const auto pair = [&](const Executor& exec) {
+      auto a = session(exec, prompt);
+      auto b = session(exec, prompt);
+      const auto tokens = std::span<const std::int32_t>(chain).first(k);
+      return std::pair(verify(exec, *a, tokens),
+                       decode_tokens(exec, *b, tokens));
+    };
+    const auto [sv, sd] = pair(*stock);
+    const auto [lv, ld] = pair(*looped);
+    judge("verify " + std::to_string(k) + " rows vs " + std::to_string(k) +
+              " decodes",
+          sv, sd, lv, ld);
+  }
+
+  // 2. An eight-row verification cut back to every keep point (a draft
+  // rejected there), then three greedy steps: against the kept tokens
+  // decoded one row at a time, and against a verification of only the
+  // kept tokens, followed by the same steps. Every (layer, pass) slot the
+  // rollback restores feeds those steps.
+  for (std::uint32_t keep = 1; keep <= 8; ++keep) {
+    const auto rows = [&](const Executor& exec) {
+      std::string error;
+      auto cut = session(exec, prompt);
+      const auto all = verify(exec, *cut, chain);
+      if (keep < chain.size() && !exec.Rollback(*cut, keep, &error))
+        Throw("rollback", error);
+      const auto next = Argmax(
+          std::span<const float>(all).subspan(std::size_t{keep - 1} * vocab,
+                                              vocab));
+      auto stepwise = session(exec, prompt);
+      decode_tokens(exec, *stepwise,
+                    std::span<const std::int32_t>(chain).first(keep));
+      auto short_verify = session(exec, prompt);
+      verify(exec, *short_verify,
+             std::span<const std::int32_t>(chain).first(keep));
+      return std::tuple(decode(exec, *cut, next, 3),
+                        decode(exec, *stepwise, next, 3),
+                        decode(exec, *short_verify, next, 3));
+    };
+    const auto [s_cut, s_step, s_short] = rows(*stock);
+    const auto [l_cut, l_step, l_short] = rows(*looped);
+    const auto label = "keep " + std::to_string(keep) + " of 8: rollback vs ";
+    judge(label + "one-row decodes", s_cut, s_step, l_cut, l_step);
+    judge(label + "verifying only the kept rows", s_cut, s_short, l_cut,
+          l_short);
+  }
+
+  // 3. The wide copy verification (64 rows in eight-row segments) and its
+  // rollback at every segment edge, on the looped executor.
+  {
+    const int wide = WideChecks(*looped);
+    std::cout << "looped wide verification: "
+              << (wide == 0 ? "matches eight-row passes" : "FAIL") << '\n';
+    failures += wide != 0;
+  }
+
+  // 4. Four sessions verify three rows each in one ForwardBatch (twelve
+  // rows: the looped walk's LoRAs on the batched route above eight rows),
+  // then each is cut back to its own keep point and decodes three greedy
+  // steps; against the same done one session at a time.
+  {
+    constexpr std::size_t kSessions = 4;
+    constexpr std::uint32_t kRows = 3;
+    const auto run = [&](const Executor& exec, bool together) {
+      std::string error;
+      std::vector<std::unique_ptr<rocm::Session>> sessions;
+      std::array<std::vector<std::int32_t>, kSessions> drafts;
+      std::vector<Executor::BatchItem> items;
+      for (std::size_t i = 0; i < kSessions; ++i) {
+        std::vector<std::int32_t> tokens(60 + 25 * i);
+        for (std::size_t t = 0; t < tokens.size(); ++t)
+          tokens[t] = prompt[(t + 31 * i) % prompt.size()];
+        sessions.push_back(session(exec, tokens));
+        for (std::uint32_t r = 0; r < kRows; ++r)
+          drafts[i].push_back(static_cast<std::int32_t>(
+              (r * 7919 + i * 104729 + 5) % (vocab - 2)));
+        items.push_back({sessions[i].get(), drafts[i], true});
+      }
+      std::vector<std::vector<float>> rows(kSessions);
+      for (std::size_t i = 0; i < kSessions; ++i)
+        rows[i].resize(std::size_t{kRows} * vocab);
+      if (together) {
+        if (!exec.ForwardBatch(items, &error))
+          Throw("batched verification", error);
+        for (std::size_t i = 0; i < kSessions; ++i)
+          if (!exec.SelectBatchLogits(static_cast<std::uint32_t>(i * kRows),
+                                      kRows, rows[i].data(), &error))
+            Throw("batched verification rows", error);
+      } else {
+        for (std::size_t i = 0; i < kSessions; ++i)
+          if (!exec.ForwardBatch(std::span(&items[i], 1), &error) ||
+              !exec.SelectBatchLogits(0, kRows, rows[i].data(), &error))
+            Throw("one-session verification", error);
+      }
+      std::vector<float> out;
+      for (std::size_t i = 0; i < kSessions; ++i) {
+        const auto keep = static_cast<std::uint32_t>(1 + i % kRows);
+        if (keep < kRows && !exec.Rollback(*sessions[i], keep, &error))
+          Throw("batched rollback", error);
+        const auto next =
+            Argmax(std::span<const float>(rows[i]).subspan(
+                std::size_t{keep - 1} * vocab, vocab));
+        out.insert(out.end(), rows[i].begin(), rows[i].end());
+        const auto steps = decode(exec, *sessions[i], next, 3);
+        out.insert(out.end(), steps.begin(), steps.end());
+      }
+      return out;
+    };
+    judge("4 sessions x 3 rows verified together vs one at a time",
+          run(*stock, true), run(*stock, false), run(*looped, true),
+          run(*looped, false));
+  }
+
+  // 5. The draft block reads the looped trunk's final residual and keeps
+  // its own weights: (a) given the same hidden row, the looped executor's
+  // draft block computes exactly what the stock one does (no loop LoRA leaks
+  // into it); (b) drafts after a looped verification repeat exactly;
+  // (c) two sessions' drafts through MtpForwardBatch + MtpHeads equal
+  // MtpForward one session at a time.
+  {
+    std::string error;
+    std::vector<float> hidden(c.HcDim());
+    std::uint64_t state = 0x5EED;
+    for (float& v : hidden) {
+      std::uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+      z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+      z ^= z >> 31;
+      v = static_cast<float>(z >> 40) / 8388608.0F - 1.0F;
+    }
+    float* device = nullptr;
+    if (hipMalloc(&device, hidden.size() * sizeof(float)) != hipSuccess ||
+        hipMemcpy(device, hidden.data(), hidden.size() * sizeof(float),
+                  hipMemcpyHostToDevice) != hipSuccess)
+      throw std::runtime_error("draft input setup");
+    const auto head = [&](const Executor& exec) {
+      auto s = exec.CreateSession(gufo::core::SessionMode::kSpeculative, 64,
+                                  &error);
+      if (!s)
+        Throw("draft session", error);
+      std::vector<std::int32_t> tokens;
+      std::int32_t token = 42;
+      for (int step = 0; step < 4; ++step) {
+        std::int32_t next = -1;
+        if (!exec.MtpForward(*s, std::span<const std::int32_t>(&token, 1),
+                             step == 0 ? 0 : -1, {.token = &next}, &error,
+                             step == 0 ? device : nullptr))
+          Throw("draft step", error);
+        tokens.push_back(next);
+        token = next;
+      }
+      return tokens;
+    };
+    const auto stock_tokens = head(*stock);
+    const auto loop_tokens = head(*looped);
+    hipFree(device);
+    const bool same_block = stock_tokens == loop_tokens;
+    std::cout << "draft block on one hidden row, looped vs stock executor: "
+              << (same_block ? "same 4 drafts" : "DIFFERENT drafts  FAIL")
+              << '\n';
+    failures += !same_block;
+
+    const auto drafts = [&](const Executor& exec) {
+      auto s = session(exec, prompt);
+      const auto rows =
+          verify(exec, *s, std::span<const std::int32_t>(chain).first(4));
+      if (!exec.Rollback(*s, 4, &error))
+        Throw("draft rollback", error);
+      std::vector<std::int32_t> in(chain.begin() + 1, chain.begin() + 4);
+      in.push_back(Argmax(
+          std::span<const float>(rows).subspan(std::size_t{3} * vocab, vocab)));
+      std::vector<std::int32_t> out;
+      std::int32_t token = -1;
+      if (!exec.MtpForward(*s, in, 0, {.token = &token}, &error))
+        Throw("draft catch-up", error);
+      out.push_back(token);
+      for (int step = 0; step < 3; ++step) {
+        const std::int32_t previous = token;
+        if (!exec.MtpForward(*s, std::span<const std::int32_t>(&previous, 1),
+                             -1, {.token = &token}, &error))
+          Throw("draft chain", error);
+        out.push_back(token);
+      }
+      return out;
+    };
+    const auto first = drafts(*looped);
+    const bool repeat = drafts(*looped) == first;
+    std::cout << "looped drafts after a verification, run twice: "
+              << (repeat ? "exact" : "DIFFER  FAIL") << " (looped "
+              << (drafts(*stock) == first ? "same as" : "differs from")
+              << " stock)\n";
+    failures += !repeat;
+
+    std::array<std::unique_ptr<rocm::Session>, 2> batched;
+    std::array<std::unique_ptr<rocm::Session>, 2> serial;
+    std::array<std::vector<std::int32_t>, 2> tokens;
+    std::array<Executor::MtpBatchItem, 2> items;
+    std::array<gufo::models::qwen4exp::MtpCandidateLogits, 2> expected;
+    std::array<gufo::models::qwen4exp::MtpCandidateLogits, 2> actual;
+    std::array<Executor::MtpHeadItem, 2> heads;
+    bool same = true;
+    // As mtp_audit does: each session keeps its own trunk rows, so the
+    // serial drafts run right after their verification and the batched
+    // ones after all of them.
+    for (std::size_t i = 0; i < 2; ++i) {
+      tokens[i].assign(chain.begin() + i, chain.begin() + i + 2 + 3 * i);
+      batched[i] = session(*looped, prompt);
+      serial[i] = session(*looped, prompt);
+      for (auto* s : {batched[i].get(), serial[i].get()}) {
+        verify(*looped, *s, tokens[i]);
+        if (!looped->Rollback(*s, static_cast<std::uint32_t>(tokens[i].size()),
+                              &error))
+          Throw("draft batch rollback", error);
+      }
+      if (!looped->MtpForward(*serial[i], tokens[i], 0,
+                              {.candidates = &expected[i]}, &error))
+        Throw("serial draft", error);
+      items[i] = {batched[i].get(), tokens[i], 0};
+      heads[i] = {batched[i].get(), {.candidates = &actual[i]}};
+    }
+    if (!looped->MtpForwardBatch(items, &error) ||
+        !looped->MtpHeads(heads, &error))
+      Throw("batched drafts", error);
+    for (std::size_t i = 0; i < 2; ++i)
+      same &= actual[i].ids == expected[i].ids &&
+              actual[i].logits == expected[i].logits;
+    std::cout << "looped drafts, MtpForwardBatch + MtpHeads vs MtpForward: "
+              << (same ? "exact" : "DIFFER  FAIL") << '\n';
+    failures += !same;
+  }
   return failures;
 }
 
@@ -1109,7 +1487,8 @@ int main(int argc, char** argv) {
     if (!ngram)
       Throw("n-gram table", error);
     if (looped) {
-      const int failures = LoopedChecks(*model, ngram.get());
+      const int failures = LoopedChecks(*model, ngram.get()) +
+                           LoopedSpeculationChecks(*model, ngram.get());
       if (failures != 0) {
         std::cerr << failures << " looped check(s) failed\n";
         return 1;

@@ -51,6 +51,35 @@ namespace gufo::models::qwen4exp {
   return costs;
 }
 
+/// Provisional costs for a looped trunk, derived from the model's stock
+/// table until looped tables are measured (--cost-audit on a looped load).
+/// `visit_ratio` is layer visits per token over trunk layers (64/48 for
+/// Flash-Next at T = 2). The MTP draft block is not looped, so only the
+/// target's share grows: every width pays the looped base decode, priced
+/// from width 1 with kLoopBaseFactor, and each further verified row a share
+/// kLoopRowShare of the stock marginal cost per extra visit fraction.
+/// Factors from the 2026-12-06 Flash-Next T = 2 measurements (AR 31.2 ms
+/// stock against 45.7 ms looped: 1.39 x the visit-ratio increase).
+inline constexpr const char* kLoopedMtpCostsVersion = "looped-derived-v0";
+[[nodiscard]] inline MtpCostTable LoopedMtpCosts(const MtpCostTable& stock,
+                                                 float visit_ratio) noexcept {
+  constexpr float kLoopBaseFactor = 1.39F;
+  constexpr float kLoopRowShare = 0.42F;
+  const float extra = std::max(visit_ratio - 1.0F, 0.0F);
+  MtpCostTable out = stock;
+  const auto derive = [&](const float* in, float* row) {
+    const float base = in[0] * extra * kLoopBaseFactor;
+    for (std::size_t w = 0; w < 8; ++w)
+      row[w] = in[w] + base + (in[w] - in[0]) * extra * kLoopRowShare;
+  };
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t c = 0; c < 5; ++c)
+      derive(stock.cycle[i][c], out.cycle[i][c]);
+    derive(stock.sampled_subset[i], out.sampled_subset[i]);
+  }
+  return out;
+}
+
 }  // namespace gufo::models::qwen4exp
 
 #endif  // GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_MTP_COSTS_HPP_
