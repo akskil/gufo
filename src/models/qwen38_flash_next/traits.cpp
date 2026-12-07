@@ -69,40 +69,42 @@ constexpr qwen4exp::MtpCostTable kMtpCosts{
 // The draft block is not looped. Depth 0 uses the 4096 delta, C2 and C6
 // interpolate by concurrency, depth 32768 above C1 adds C times the C1
 // depth increase, and the sampled-prefix rows add the C1 delta. Generator:
-// gufo-loop-adapter scripts/bench/looped_cost_table.py.
+// gufo-loop-adapter scripts/bench/looped_cost_table.py. Re-measured the same
+// day after the tiled loop combine kernels (an extra verified row now costs
+// about 1.35x stock, was up to 2.1x); version v2.
 constexpr qwen4exp::MtpCostTable kLoopedT2MtpCosts{
     .cycle =
         {
             {
                 // Context 0
-                {51.1F, 63.7F, 76.3F, 89.7F, 101.9F, 113.8F, 125.1F, 136.0F},  // C1
-                {63.0F, 84.1F, 106.2F, 130.3F, 156.5F, 176.3F, 198.7F, 216.2F},  // C2
-                {82.9F, 121.3F, 164.7F, 202.8F, 248.7F, 285.6F, 331.0F, 367.1F},  // C4
-                {101.7F, 159.8F, 217.1F, 274.2F, 332.1F, 396.5F, 457.8F, 511.8F},  // C6
-                {119.9F, 191.4F, 265.1F, 341.7F, 419.0F, 493.8F, 574.9F, 650.2F},  // C8
+                {53.6F, 64.2F, 74.8F, 86.1F, 96.3F, 106.2F, 115.4F, 124.3F},  // C1
+                {63.5F, 79.9F, 97.2F, 116.5F, 137.9F, 153.0F, 170.5F, 183.3F},  // C2
+                {79.6F, 107.7F, 140.8F, 168.6F, 204.2F, 230.8F, 265.9F, 291.7F},  // C4
+                {89.7F, 134.3F, 178.2F, 221.8F, 266.3F, 317.2F, 365.1F, 405.5F},  // C6
+                {99.2F, 154.1F, 211.2F, 271.1F, 331.8F, 389.9F, 454.4F, 513.1F},  // C8
             },
             {
                 // Context 4096
-                {52.3F, 65.7F, 80.0F, 93.7F, 106.9F, 120.7F, 134.0F, 148.0F},  // C1
-                {66.0F, 88.8F, 112.7F, 136.9F, 164.1F, 186.0F, 208.1F, 227.6F},  // C2
-                {87.6F, 128.4F, 174.7F, 213.8F, 259.8F, 300.0F, 345.9F, 388.2F},  // C4
-                {108.4F, 170.5F, 233.4F, 291.8F, 354.0F, 421.2F, 484.2F, 544.1F},  // C6
-                {129.1F, 203.8F, 287.4F, 364.6F, 450.3F, 525.4F, 612.9F, 695.1F},  // C8
+                {54.8F, 66.2F, 78.5F, 90.1F, 101.3F, 113.1F, 124.3F, 136.3F},  // C1
+                {66.5F, 84.6F, 103.7F, 123.1F, 145.5F, 162.7F, 179.9F, 194.7F},  // C2
+                {84.3F, 114.8F, 150.8F, 179.6F, 215.3F, 245.2F, 280.8F, 312.8F},  // C4
+                {96.4F, 145.0F, 194.5F, 239.4F, 288.2F, 341.9F, 391.5F, 437.8F},  // C6
+                {108.4F, 166.5F, 233.5F, 294.0F, 363.1F, 421.5F, 492.4F, 558.0F},  // C8
             },
             {
                 // Context 32768
-                {54.8F, 67.9F, 81.3F, 94.6F, 109.7F, 123.4F, 138.2F, 150.9F},  // C1
-                {71.2F, 92.7F, 114.4F, 138.3F, 166.7F, 188.9F, 212.5F, 232.3F},  // C2
-                {97.7F, 136.1F, 180.1F, 219.3F, 269.5F, 311.5F, 358.1F, 395.7F},  // C4
-                {123.5F, 181.4F, 241.1F, 301.6F, 366.1F, 436.2F, 498.3F, 551.2F},  // C6
-                {148.9F, 218.9F, 295.7F, 377.5F, 471.0F, 552.8F, 636.2F, 722.7F},  // C8
+                {58.0F, 68.9F, 80.1F, 91.3F, 104.3F, 115.9F, 128.5F, 139.1F},  // C1
+                {73.0F, 89.5F, 106.2F, 125.1F, 148.5F, 165.8F, 184.4F, 199.2F},  // C2
+                {96.9F, 124.5F, 157.8F, 186.3F, 225.8F, 257.1F, 293.0F, 319.9F},  // C4
+                {115.1F, 159.0F, 204.6F, 251.1F, 301.5F, 357.5F, 405.6F, 444.4F},  // C6
+                {133.1F, 185.6F, 245.1F, 309.4F, 385.5F, 449.8F, 515.8F, 584.9F},  // C8
             },
         },
     .sampled_subset =
         {
-            {47.0F, 58.7F, 67.3F, 77.1F, 87.1F, 96.1F, 107.4F, 118.1F},
-            {47.7F, 59.3F, 68.9F, 78.8F, 88.6F, 98.1F, 109.7F, 120.7F},
-            {47.5F, 58.9F, 68.7F, 78.6F, 88.1F, 97.4F, 109.0F, 119.8F},
+            {49.5F, 59.2F, 65.8F, 73.5F, 81.5F, 88.5F, 97.7F, 106.4F},
+            {50.2F, 59.8F, 67.4F, 75.2F, 83.0F, 90.5F, 100.0F, 109.0F},
+            {50.7F, 59.9F, 67.5F, 75.3F, 82.7F, 89.9F, 99.3F, 108.0F},
         },
 };
 
@@ -133,7 +135,7 @@ public:
   [[nodiscard]] LoopedMtpCosts looped_mtp_costs(
       std::uint32_t passes, std::uint32_t core_layers) const noexcept override {
     if (passes == 2 && core_layers == 16)
-      return {&kLoopedT2MtpCosts, "looped-t2-measured-v1"};
+      return {&kLoopedT2MtpCosts, "looped-t2-measured-v2"};
     return {};
   }
 };
