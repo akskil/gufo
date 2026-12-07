@@ -232,17 +232,37 @@ void CheckEntryAndMixer(std::uint32_t rows, std::uint32_t streams,
   Require(entry_error < 5e-5,
           "workspace entry differs from ApplyWorkspaceEntry: " +
               std::to_string(entry_error));
+  // The tiled entry equals the per-element form bit for bit.
+  {
+    const auto per_row = Zeros(anchor.size());
+    q::LoopEntryCombineRows(d_anchor.get(), d_prev.get(), inv_m.get(),
+                            rms_a.get(), norm_s.get(), entry_b.get(), low.get(),
+                            rank, gs.get(), gm.get(), per_row.get(), n, rows, n,
+                            streams, nullptr);
+    CheckHip(hipGetLastError(), "per-row entry launch");
+    const auto reference = Download(per_row, anchor.size());
+    Require(std::memcmp(reference.data(), gpu_entry.data(),
+                        reference.size() * sizeof(float)) == 0,
+            "tiled workspace entry differs from the per-element form");
+  }
   const q::LoopDownInput mix_input{d_prev.get(),   n,      n, inv_m.get(),
                                    mix_norm.get(), streams};
   q::LoopDown(&mix_input, 1, mix_a.get(), rank, low.get(), rows, nullptr);
+  const auto per_row_mixed = Upload(gpu_entry);
   q::LoopMixerCombine(d_res.get(), n, mix_b.get(), low.get(), rank, g.get(),
                       dk.get(), rows, n, nullptr);
+  q::LoopMixerCombineRows(per_row_mixed.get(), n, mix_b.get(), low.get(), rank,
+                          g.get(), dk.get(), rows, n, nullptr);
   CheckHip(hipGetLastError(), "mixer launch");
   const auto gpu_mixed = Download(d_res, anchor.size());
   const double mixer_error = Error(gpu_mixed, cpu_mixed, rows, n, n, n);
   Require(mixer_error < 5e-5,
           "cross-pass mixer differs from ApplyCrossPassMixer: " +
               std::to_string(mixer_error));
+  const auto reference_mixed = Download(per_row_mixed, anchor.size());
+  Require(std::memcmp(reference_mixed.data(), gpu_mixed.data(),
+                      gpu_mixed.size() * sizeof(float)) == 0,
+          "tiled cross-pass mixer differs from the per-element form");
 }
 
 }  // namespace
@@ -259,6 +279,12 @@ int main() {
     CheckEntryAndMixer(5, 4, 2560, 128);
     CheckEntryAndMixer(3, 4, 96, 8);
     CheckEntryAndMixer(1, 2, 300, 13);
+    // Row counts around the 8-row tile of the tiled combines, at
+    // Flash-Next's shape, and ranks that end mid-slice.
+    for (const std::uint32_t rows : {1U, 8U, 9U, 32U, 37U})
+      CheckEntryAndMixer(rows, 4, 2560, 128);
+    CheckEntryAndMixer(17, 4, 2560, 40);
+    CheckEntryAndMixer(6, 3, 333, 33);
     std::cout << "loop ops ok\n";
     return 0;
   } catch (const std::exception& error) {

@@ -68,6 +68,22 @@ void LoopMixerCombine(float* x, std::uint32_t ld, const float* b,
                       const float* dk, std::uint32_t rows, std::uint32_t n,
                       hipStream_t stream);
 
+/// The two combines above computed one element per thread, each thread
+/// reading its row of `b` for every row (the first form). The launchers
+/// above stage `b` through shared memory and must equal these bit for bit;
+/// loop_ops_test holds them to it.
+void LoopEntryCombineRows(const float* anchor, const float* m_prev,
+                          const float* inv_m, const float* rms_a,
+                          const float* norm_s, const float* b, const float* low,
+                          std::uint32_t rank, const float* gs, const float* gm,
+                          float* out, std::uint32_t ld, std::uint32_t rows,
+                          std::uint32_t n, std::uint32_t streams,
+                          hipStream_t stream);
+void LoopMixerCombineRows(float* x, std::uint32_t ld, const float* b,
+                          const float* low, std::uint32_t rank, const float* g,
+                          const float* dk, std::uint32_t rows, std::uint32_t n,
+                          hipStream_t stream);
+
 }  // namespace gufo::models::qwen4exp::rocm
 
 #endif  // GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_ROCM_LOOP_KERNELS_HPP_
